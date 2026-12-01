@@ -7,6 +7,11 @@
 //! [`push_if_unverified`] is called by the daemon continuation loop at the
 //! point where it would otherwise let the session go idle.
 //!
+//! A session whose todo list says it is waiting for background work that is
+//! still running (a long build, a training run, swarm workers) is waiting, not
+//! finished. The check is postponed: jcode wakes the session when that work
+//! ends, and that turn's end is checked.
+//!
 //! [`retry_after_error`] keeps a turn the daemon started itself alive across
 //! provider errors (usage limits, outages): nobody is watching at night, and
 //! without it the session would sit idle with the goal still open.
@@ -73,6 +78,24 @@ fn gated_session(agent: &Agent) -> Option<(String, PathBuf)> {
     Some((session_id, PathBuf::from(agent.working_dir()?)))
 }
 
+/// Running work split into what an unfinished todo is waiting for (its
+/// `waiting_on` tasks, the workers it is assigned to) and what merely runs in
+/// the background, such as a dev server.
+fn running_work(todos: &crate::todo::followup::TodoSnapshot) -> (Vec<String>, Vec<String>) {
+    let unfinished: Vec<_> = todos
+        .todos
+        .iter()
+        .filter(|todo| crate::todo::followup::is_incomplete_todo(todo))
+        .collect();
+    let (mut awaited, unawaited): (Vec<String>, Vec<String>) = todos
+        .running_background_tasks
+        .iter()
+        .cloned()
+        .partition(|id| unfinished.iter().any(|todo| todo.waiting_on.contains(id)));
+    awaited.extend(todos.running_workers.iter().cloned());
+    (awaited, unawaited)
+}
+
 /// The user sent a message: earlier failure counts no longer say the session is stuck.
 pub(super) fn note_user_turn(agent: &Agent) {
     if let Some((session_id, cwd)) = gated_session(agent) {
@@ -82,14 +105,18 @@ pub(super) fn note_user_turn(agent: &Agent) {
 
 /// Run the project's verify command when the session is about to go idle.
 ///
+/// `todos` is the session's todo state with the work that is running for it.
+///
 /// Returns `true` after a failed check was handed to the model and that turn
 /// ran, so the caller should evaluate the turn end again. Returns `false` when
 /// the session may stop: no active goal, the check passed, the session is
-/// stuck on the same failure, or the user switched continuation off.
+/// stuck on the same failure, the user switched continuation off, or a todo is
+/// waiting for running background work.
 pub(super) async fn push_if_unverified(
     agent: &mut Agent,
     lease: &crate::agent::TurnLease,
     event_tx: &mpsc::UnboundedSender<ServerEvent>,
+    todos: &crate::todo::followup::TodoSnapshot,
 ) -> Result<bool> {
     let Some((session_id, cwd)) = gated_session(agent) else {
         return Ok(false);
@@ -100,6 +127,21 @@ pub(super) async fn push_if_unverified(
     let Some(goal) = jcode_project_control::active_goal(&cwd, &session_id) else {
         return Ok(false);
     };
+    let (awaited, unawaited) = running_work(todos);
+    if !awaited.is_empty() {
+        crate::logging::info(&format!(
+            "PROJECT_GATE session={session_id} outcome=waiting running={}",
+            awaited.len()
+        ));
+        notify(
+            event_tx,
+            format!(
+                "Goal check postponed: the todo list is waiting for work that is still running ({}). The session wakes when it ends, and the goal is checked after that turn.",
+                awaited.join(", ")
+            ),
+        );
+        return Ok(false);
+    }
     notify(
         event_tx,
         format!(
@@ -136,7 +178,16 @@ pub(super) async fn push_if_unverified(
             notify(event_tx, notice);
             Ok(false)
         }
-        GateOutcome::Failed { message, notice } => {
+        GateOutcome::Failed {
+            mut message,
+            notice,
+        } => {
+            if !unawaited.is_empty() {
+                message.push_str(&format!(
+                    "\n\nBackground tasks of this session are still running: {}. If the goal depends on one of them, do not report on it now: record the wait with the todo tool (`waiting_on` with the task id on the todo it blocks) and end the turn. The harness then postpones this check until the task has ended.",
+                    unawaited.join(", ")
+                ));
+            }
             // The check can take minutes. Respect a stop that arrived meanwhile.
             if agent.graceful_shutdown_signal().is_set()
                 || !super::runtime_ssh_loops::continuation_allowed(&session_id)

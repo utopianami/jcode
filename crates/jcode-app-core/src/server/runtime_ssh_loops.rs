@@ -538,7 +538,7 @@ pub(super) async fn run_reserved_followups(
         })?;
         apply_effects(&session_id, &decision.effects)?;
         let Some(followup) = decision.follow_up else {
-            if super::project_gate::push_if_unverified(agent, lease, &event_tx).await? {
+            if super::project_gate::push_if_unverified(agent, lease, &event_tx, &snapshot).await? {
                 continue;
             }
             if let Some(notice) = decision.notice {

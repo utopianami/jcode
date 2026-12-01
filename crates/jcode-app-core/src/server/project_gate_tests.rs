@@ -506,3 +506,119 @@ async fn errors_are_not_retried_without_an_active_goal() {
     assert!(result.is_err());
     assert!(provider.prompts.lock().unwrap().is_empty());
 }
+
+/// Background work for `agent`'s session that keeps running until the returned
+/// sender is used or dropped. Returns its task id as well.
+async fn background_job(agent: &Agent) -> (String, tokio::sync::oneshot::Sender<()>) {
+    let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+    let info = crate::background::global()
+        .spawn("bash", agent.session_id(), move |_output| async move {
+            let _ = finished.await;
+            Ok(crate::background::TaskResult::completed(Some(0)))
+        })
+        .await;
+    (info.task_id, finish)
+}
+
+async fn wait_until_finished(task_id: &str) {
+    for _ in 0..200 {
+        let running = crate::background::global()
+            .status(task_id)
+            .await
+            .is_some_and(|task| matches!(task.status, crate::bus::BackgroundTaskStatus::Running));
+        if !running {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("background task {task_id} did not finish");
+}
+
+fn todo_waiting_on(task_id: &str, status: &str) -> crate::todo::TodoItem {
+    crate::todo::TodoItem {
+        id: "train".into(),
+        content: "wait for the long run and use its result".into(),
+        status: status.into(),
+        priority: "high".into(),
+        waiting_on: vec![task_id.to_string()],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn the_check_is_postponed_while_a_todo_waits_for_running_background_work() {
+    let home = TestHome::new();
+    let project = home.project();
+    let provider = ClaimsDoneProvider::default();
+    let mut agent = agent_in(&project, &provider);
+    // The model started a long job, recorded that a todo waits for it, and ended
+    // its turn. That is waiting, not a false "done".
+    let (task_id, finish) = background_job(&agent).await;
+    crate::todo::save_todos(
+        agent.session_id(),
+        &[todo_waiting_on(&task_id, "in_progress")],
+    )
+    .unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    run_followups(&mut agent, tx).await.unwrap();
+
+    assert_eq!(verify_runs(&project), 0, "no check while the job runs");
+    assert!(
+        provider.prompts.lock().unwrap().is_empty(),
+        "nothing pushed"
+    );
+    assert_eq!(goal_status(&project), "active");
+    let notices = notices(&mut rx);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("Goal check postponed") && n.contains(&task_id)),
+        "{notices:?}"
+    );
+
+    // The job ends (jcode wakes the session then), the work is there, and the
+    // next turn end is checked as usual.
+    std::fs::write(project.join("fixed.txt"), "made by the job").unwrap();
+    drop(finish);
+    wait_until_finished(&task_id).await;
+    crate::todo::save_todos(
+        agent.session_id(),
+        &[todo_waiting_on(&task_id, "completed")],
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    run_followups(&mut agent, tx).await.unwrap();
+
+    assert_eq!(verify_runs(&project), 1);
+    assert_eq!(goal_status(&project), "done");
+}
+
+#[tokio::test]
+async fn background_work_no_todo_waits_for_does_not_postpone_the_check() {
+    let home = TestHome::new();
+    let project = home.project();
+    // A dev server left running in the background is no reason to skip the
+    // check. The model does the work when it is pushed.
+    let provider = ClaimsDoneProvider {
+        fix: Some((1, project.join("fixed.txt"))),
+        ..Default::default()
+    };
+    let mut agent = agent_in(&project, &provider);
+    let (task_id, _finish) = background_job(&agent).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    run_followups(&mut agent, tx).await.unwrap();
+
+    let prompts = provider.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(prompts[0].contains(jcode_project_control::VERIFY_FAILED_PREFIX));
+    // The push says how to make the harness wait, in case the model was waiting.
+    assert!(
+        prompts[0].contains(&task_id) && prompts[0].contains("waiting_on"),
+        "{}",
+        prompts[0]
+    );
+    assert_eq!(verify_runs(&project), 2, "the failure, then the pass");
+    assert_eq!(goal_status(&project), "done");
+}
