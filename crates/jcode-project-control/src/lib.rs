@@ -6,7 +6,9 @@
 //! [`evaluate`] whenever a turn is about to end for good. The verify command's
 //! exit code, not the model's own report, decides whether the work is done:
 //!
-//! * exit 0: the goal is marked `done` and the turn ends.
+//! * exit 0: the goal is marked `done` and the turn ends. When the goal names
+//!   an `evaluate` command, that command runs first (an independent evaluator,
+//!   see [`EVALUATION_FAILED_PREFIX`]) and has to accept the result as well.
 //! * anything else: [`GateOutcome::Failed`] carries a message for the model and
 //!   the session keeps working.
 //! * the same failure [`MAX_SAME_FAILURES`] times in a row, or
@@ -20,6 +22,7 @@
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
+    ffi::OsString,
     fs,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -33,8 +36,17 @@ use std::{
 
 /// First words of the message sent back to the model when verification fails.
 pub const VERIFY_FAILED_PREFIX: &str = "VERIFY FAILED";
+/// First words of the message sent back to the model when the verify command
+/// passed but the independent evaluation rejected the result.
+pub const EVALUATION_FAILED_PREFIX: &str = "EVALUATION FAILED";
 /// Identical failures in a row before the gate stops pushing.
 pub const MAX_SAME_FAILURES: u32 = 5;
+/// Identical failures in a row before the model is told to change its approach.
+pub const CHANGE_APPROACH_AFTER: u32 = 3;
+/// Rejections by the evaluator, since the user's last message, before the gate
+/// stops. An evaluator can be wrong, so the user looks at it sooner than at a
+/// failing command.
+pub const MAX_EVALUATION_REJECTIONS: u32 = 3;
 /// Failures of any kind, since the user's last message, before the gate stops.
 pub const MAX_TOTAL_FAILURES: u32 = 30;
 
@@ -43,7 +55,17 @@ const GOAL_FILE: &str = "goal.json";
 const LOG_FILE: &str = "verify-log.jsonl";
 const STATE_FILE: &str = "gate-state.json";
 const OUTPUT_FILE: &str = "verify-output.log";
+const EVALUATE_OUTPUT_FILE: &str = "evaluate-output.log";
 const DEFAULT_TIMEOUT_SECS: u64 = 900;
+const DEFAULT_EVALUATE_TIMEOUT_SECS: u64 = 900;
+/// Exit code of the evaluate command that means "the result is rejected". Zero
+/// accepts. Anything else means the evaluation itself could not be carried out.
+const EVALUATE_REJECTED: i32 = 1;
+/// Last line of a notice that hands the problem to the user.
+const CONTINUE_OR_PAUSE: &str = "Send a message to continue, or run `jcode-harness goal pause` in your terminal to switch the check off.";
+/// Last line of the notice when the evaluator itself could not run.
+const RETRY_OR_SKIP_EVALUATION: &str = "Send a message to try again once the evaluator works (`jcode-harness goal status` shows its last error). \
+     To finish on the verify command alone, set the goal again in your terminal with `--no-evaluate`.";
 const TAIL_LINES: usize = 60;
 const TAIL_BYTES: usize = 4000;
 
@@ -51,11 +73,14 @@ const TAIL_BYTES: usize = 4000;
 pub enum GateOutcome {
     /// No active goal applies to this session. Behave exactly as without the gate.
     NotApplicable,
-    /// The verify command passed. The goal is now `done`.
+    /// The verify command passed, and so did the evaluation when the goal has
+    /// one. The goal is now `done`.
     Passed { notice: String },
-    /// The verify command failed. Send `message` to the model and keep working.
+    /// The verify command failed, or the evaluator rejected the result. Send
+    /// `message` to the model and keep working.
     Failed { message: String, notice: String },
-    /// Verification keeps failing without progress. Stop and tell the user.
+    /// No progress (the same failure over and over, repeated rejections), or
+    /// the evaluation could not run. Stop and tell the user.
     Stalled { notice: String },
 }
 
@@ -67,6 +92,26 @@ pub struct Goal {
     pub text: String,
     pub verify: String,
     pub timeout_secs: u64,
+    /// Command that judges the result once `verify` passes: exit 0 accepts,
+    /// exit 1 rejects (its output goes to the model), anything else means it
+    /// could not judge.
+    pub evaluate: Option<String>,
+    pub evaluate_timeout_secs: u64,
+    /// The user's instructions, one per line as `R1: text`.
+    pub requirements: Vec<String>,
+}
+
+impl Goal {
+    /// The requirement list as a paragraph for a message to the model.
+    fn requirements_paragraph(&self) -> String {
+        if self.requirements.is_empty() {
+            return String::new();
+        }
+        format!(
+            "Requirements (the user's instructions, each one must be met):\n{}\n\n",
+            self.requirements.join("\n")
+        )
+    }
 }
 
 fn read_json(path: &Path) -> Option<Value> {
@@ -96,6 +141,31 @@ fn goal_at(root: &Path) -> Option<(Value, Goal)> {
             .and_then(Value::as_u64)
             .filter(|secs| *secs > 0)
             .unwrap_or(DEFAULT_TIMEOUT_SECS),
+        evaluate: value
+            .get("evaluate")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+            .map(str::to_string),
+        evaluate_timeout_secs: value
+            .get("evaluate_timeout_seconds")
+            .and_then(Value::as_u64)
+            .filter(|secs| *secs > 0)
+            .unwrap_or(DEFAULT_EVALUATE_TIMEOUT_SECS),
+        requirements: value
+            .get("requirements")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let id = item.get("id")?.as_str()?.trim();
+                        let text = item.get("text")?.as_str()?.trim();
+                        (!id.is_empty() && !text.is_empty()).then(|| format!("{id}: {text}"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
     Some((value, goal))
 }
@@ -152,7 +222,33 @@ pub fn evaluate(cwd: &Path, session: &str) -> GateOutcome {
 /// [`evaluate`], abandoning the verify command (and changing nothing) as soon
 /// as `cancel` becomes true.
 pub fn evaluate_with_cancel(cwd: &Path, session: &str, cancel: &AtomicBool) -> GateOutcome {
-    evaluate_in(cwd, session, cancel, registry_file().as_deref())
+    evaluate_with_progress(cwd, session, cancel, &|_| {})
+}
+
+/// [`evaluate_with_cancel`], calling `progress` with a line for the user when
+/// the gate moves on to a second long step (the independent evaluation).
+pub fn evaluate_with_progress(
+    cwd: &Path,
+    session: &str,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(String),
+) -> GateOutcome {
+    evaluate_in(cwd, session, cancel, registry_file().as_deref(), progress)
+}
+
+/// How long to wait before retrying a turn that ended in an error (a usage
+/// limit, a provider outage) while a goal is active. `attempt` counts from 0.
+/// `None` once the waits add up to about six hours: stop and tell the user.
+pub fn error_retry_delay(attempt: u32) -> Option<Duration> {
+    const MINUTES: [u64; 6] = [1, 2, 5, 10, 20, 30];
+    const ATTEMPTS: u32 = 15;
+    (attempt < ATTEMPTS).then(|| {
+        let minutes = MINUTES
+            .get(attempt as usize)
+            .copied()
+            .unwrap_or(MINUTES[MINUTES.len() - 1]);
+        Duration::from_secs(minutes * 60)
+    })
 }
 
 fn evaluate_in(
@@ -160,6 +256,7 @@ fn evaluate_in(
     session: &str,
     cancel: &AtomicBool,
     registry: Option<&Path>,
+    progress: &dyn Fn(String),
 ) -> GateOutcome {
     let Some((_, found)) = find_goal(cwd, session, registry) else {
         return GateOutcome::NotApplicable;
@@ -174,37 +271,58 @@ fn evaluate_in(
         return GateOutcome::NotApplicable;
     };
     let harness = goal.root.join(HARNESS_DIR);
-    let Some(run) = run_verify(&goal, &harness.join(OUTPUT_FILE), cancel) else {
+    let verify = CommandSpec {
+        command: &goal.verify,
+        what: "verify command",
+        marker: "JCODE_GOAL_VERIFY",
+        timeout_secs: goal.timeout_secs,
+    };
+    let Some(run) = run_command(&goal.root, &verify, &harness.join(OUTPUT_FILE), cancel) else {
         return GateOutcome::NotApplicable;
     };
     let state_path = harness.join(STATE_FILE);
     let now = format_utc(now_secs());
+    let previous = read_json(&state_path).unwrap_or(Value::Null);
 
-    if run.exit_code == Some(0) && !run.timed_out {
-        goal_value["status"] = json!("done");
-        goal_value["done_at"] = json!(now);
-        let saved = write_atomic(
-            &harness.join(GOAL_FILE),
-            &format!(
-                "{}\n",
-                serde_json::to_string_pretty(&goal_value).unwrap_or_default()
-            ),
+    if run.passed() {
+        append_log(&harness, &now, session, "verify", &run, "passed", "");
+        let Some(command) = goal.evaluate.as_deref() else {
+            let saved = mark_done(&harness, &mut goal_value, &now);
+            let mut notice = format!(
+                "Goal check passed ({}). Goal marked done: {}",
+                run.describe(),
+                one_line(&goal.text, 160)
+            );
+            if let Err(error) = saved {
+                notice.push_str(&format!(" (could not update goal.json: {error})"));
+            }
+            return GateOutcome::Passed { notice };
+        };
+        progress(format!(
+            "Goal check passed ({}). Now running the independent evaluation: `{command}` (live output: .harness/{EVALUATE_OUTPUT_FILE})",
+            run.describe()
+        ));
+        let evaluate = CommandSpec {
+            command,
+            what: "evaluate command",
+            marker: "JCODE_GOAL_EVALUATE",
+            timeout_secs: goal.evaluate_timeout_secs,
+        };
+        let Some(judged) = run_command(
+            &goal.root,
+            &evaluate,
+            &harness.join(EVALUATE_OUTPUT_FILE),
+            cancel,
+        ) else {
+            return GateOutcome::NotApplicable;
+        };
+        let now = format_utc(now_secs());
+        return evaluation_outcome(
+            &harness, &goal, &mut goal_value, &previous, session, &now, &run, &judged,
         );
-        let _ = fs::remove_file(&state_path);
-        append_log(&harness, &now, session, &run, "passed", "");
-        let mut notice = format!(
-            "Goal check passed ({}). Goal marked done: {}",
-            run.describe(),
-            one_line(&goal.text, 160)
-        );
-        if let Err(error) = saved {
-            notice.push_str(&format!(" (could not update goal.json: {error})"));
-        }
-        return GateOutcome::Passed { notice };
     }
 
     let print = fingerprint(run.exit_code, &run.tail);
-    let previous = read_json(&state_path).unwrap_or(Value::Null);
     let same = if previous.get("fingerprint").and_then(Value::as_str) == Some(print.as_str()) {
         count(&previous, "same_failures") + 1
     } else {
@@ -215,7 +333,13 @@ fn evaluate_in(
         &state_path,
         &format!(
             "{}\n",
-            json!({"fingerprint": print, "same_failures": same, "total_failures": total, "updated_at": now})
+            json!({
+                "fingerprint": print,
+                "same_failures": same,
+                "total_failures": total,
+                "evaluation_rejections": count(&previous, "evaluation_rejections"),
+                "updated_at": now,
+            })
         ),
     );
     let stalled = same >= MAX_SAME_FAILURES || total >= MAX_TOTAL_FAILURES;
@@ -223,6 +347,7 @@ fn evaluate_in(
         &harness,
         &now,
         session,
+        "verify",
         &run,
         if stalled { "stalled" } else { "failed" },
         &print,
@@ -237,8 +362,7 @@ fn evaluate_in(
         return GateOutcome::Stalled {
             notice: format!(
                 "Goal check failed {why} ({}). Not pushing the model any further.\n\
-                 Goal: {}\nVerify: {}\nLast output:\n{}\n\
-                 Send a message to continue, or run `jcode-harness goal pause` in your terminal to switch the check off.",
+                 Goal: {}\nVerify: {}\nLast output:\n{}\n{CONTINUE_OR_PAUSE}",
                 run.describe(),
                 one_line(&goal.text, 300),
                 goal.verify,
@@ -246,18 +370,30 @@ fn evaluate_in(
             ),
         };
     }
+    let change_approach = if same >= CHANGE_APPROACH_AFTER {
+        format!(
+            "\n\nThis is the same failure {same} times in a row, so repeating what you did will not work. \
+             Before you change anything else: write down what you tried and why each attempt failed, find the actual cause \
+             (read the failing output and the code it points at, check the documentation, run a smaller experiment), \
+             then take a different approach. After {MAX_SAME_FAILURES} identical failures the harness stops and hands the problem to the user."
+        )
+    } else {
+        String::new()
+    };
     GateOutcome::Failed {
         message: format!(
             "{VERIFY_FAILED_PREFIX}: the project goal is not met yet (failed check {total}, {same} in a row with this result).\n\n\
              Goal: {}\n\
+             {}\
              Verify command, run by the harness in {}: {}\n\
              Result: {}\n\n\
              Output (last lines):\n{}\n\n\
              The harness decides when this goal is done, not you: it reruns this command every time you stop. \
              Keep working until it passes. Do not weaken or bypass the check, and do not edit the goal, the verify command or locked files. \
              If the goal truly cannot be met, or the check itself is wrong, say exactly why and what you need from the user. \
-             Only the user can change or pause the goal.",
+             Only the user can change or pause the goal.{change_approach}",
             goal.text,
+            goal.requirements_paragraph(),
             goal.root.display(),
             goal.verify,
             run.describe(),
@@ -273,6 +409,128 @@ fn evaluate_in(
             one_line(&goal.text, 160)
         ),
     }
+}
+
+/// Decide what the evaluator's exit code means for a goal whose verify
+/// command just passed.
+#[allow(clippy::too_many_arguments)]
+fn evaluation_outcome(
+    harness: &Path,
+    goal: &Goal,
+    goal_value: &mut Value,
+    previous: &Value,
+    session: &str,
+    now: &str,
+    verified: &CommandRun,
+    judged: &CommandRun,
+) -> GateOutcome {
+    let report = if judged.tail.trim().is_empty() {
+        "(no output)"
+    } else {
+        judged.tail.as_str()
+    };
+    if judged.passed() {
+        append_log(harness, now, session, "evaluate", judged, "accepted", "");
+        let saved = mark_done(harness, goal_value, now);
+        let mut notice = format!(
+            "Goal check passed ({}) and the independent evaluation accepted the result ({}). Goal marked done: {}",
+            verified.describe(),
+            judged.describe(),
+            one_line(&goal.text, 160)
+        );
+        if let Err(error) = saved {
+            notice.push_str(&format!(" (could not update goal.json: {error})"));
+        }
+        return GateOutcome::Passed { notice };
+    }
+    if judged.exit_code != Some(EVALUATE_REJECTED) || judged.timed_out {
+        append_log(harness, now, session, "evaluate", judged, "unavailable", "");
+        return GateOutcome::Stalled {
+            notice: format!(
+                "The goal check passed, but the independent evaluation could not run ({}). \
+                 The goal stays open: it is not marked done without an evaluation.\n\
+                 Goal: {}\nEvaluate: {}\nOutput:\n{}\n{RETRY_OR_SKIP_EVALUATION}",
+                judged.describe(),
+                one_line(&goal.text, 300),
+                goal.evaluate.as_deref().unwrap_or(""),
+                last_lines(report, 15),
+            ),
+        };
+    }
+
+    let rejections = count(previous, "evaluation_rejections") + 1;
+    let total = count(previous, "total_failures") + 1;
+    let _ = write_atomic(
+        &harness.join(STATE_FILE),
+        &format!(
+            "{}\n",
+            json!({
+                "fingerprint": "",
+                "same_failures": 0,
+                "total_failures": total,
+                "evaluation_rejections": rejections,
+                "updated_at": now,
+            })
+        ),
+    );
+    let stalled = rejections >= MAX_EVALUATION_REJECTIONS || total >= MAX_TOTAL_FAILURES;
+    append_log(
+        harness,
+        now,
+        session,
+        "evaluate",
+        judged,
+        if stalled { "stalled" } else { "rejected" },
+        "",
+    );
+    if stalled {
+        return GateOutcome::Stalled {
+            notice: format!(
+                "The independent evaluation rejected the result {rejections} times since your last message. \
+                 Not pushing the model any further: please look at the report yourself, the evaluator can be wrong.\n\
+                 Goal: {}\nEvaluator's last report:\n{}\nFull verdict: .harness/evaluation.json\n{CONTINUE_OR_PAUSE}",
+                one_line(&goal.text, 300),
+                last_lines(report, 25),
+            ),
+        };
+    }
+    GateOutcome::Failed {
+        message: format!(
+            "{EVALUATION_FAILED_PREFIX}: the verify command passed, but an independent evaluator checked the project \
+             against the goal and the requirements and rejected the result (rejection {rejections}; \
+             after {MAX_EVALUATION_REJECTIONS} the harness stops and asks the user).\n\n\
+             Goal: {}\n\
+             {}\
+             Evaluator's report:\n{}\n\n\
+             The evaluator is a different model with read-only access. It judges the project files, not your summary. \
+             Fix every point it lists in the files themselves, then stop: the harness reruns the verify command and the evaluation. \
+             Do not change files only to look compliant, and do not weaken any check. \
+             If a point is factually wrong, say exactly why with evidence (file and line) and still fix the others. \
+             Do not edit the goal, the requirements, the verify command or locked files. Only the user can.",
+            goal.text,
+            goal.requirements_paragraph(),
+            report,
+        ),
+        notice: format!(
+            "Independent evaluation rejected the result ({}). Continuing toward: {}",
+            judged.describe(),
+            one_line(&goal.text, 160)
+        ),
+    }
+}
+
+fn mark_done(harness: &Path, goal_value: &mut Value, now: &str) -> std::io::Result<()> {
+    goal_value["status"] = json!("done");
+    goal_value["done_at"] = json!(now);
+    let saved = write_atomic(
+        &harness.join(GOAL_FILE),
+        &format!(
+            "{}\n",
+            serde_json::to_string_pretty(goal_value).unwrap_or_default()
+        ),
+    );
+    let _ = fs::remove_file(harness.join(STATE_FILE));
+    saved
 }
 
 /// The user spoke: forget earlier failure counts so the gate pushes again.
@@ -298,7 +556,7 @@ fn project_lock(root: &Path) -> Arc<Mutex<()>> {
     locks.entry(root.to_path_buf()).or_default().clone()
 }
 
-struct VerifyRun {
+struct CommandRun {
     exit_code: Option<i32>,
     timed_out: bool,
     seconds: f64,
@@ -306,7 +564,11 @@ struct VerifyRun {
     tail: String,
 }
 
-impl VerifyRun {
+impl CommandRun {
+    fn passed(&self) -> bool {
+        self.exit_code == Some(0) && !self.timed_out
+    }
+
     fn describe(&self) -> String {
         if self.timed_out {
             format!("timed out after {}s", self.timeout_secs)
@@ -319,16 +581,45 @@ impl VerifyRun {
     }
 }
 
-/// Run the verify command in the project root with stdout and stderr going to
-/// `output_path` (so a long check can be followed with `tail -f`). `None` when
+/// A shell command the gate runs for a goal.
+struct CommandSpec<'a> {
+    command: &'a str,
+    /// How messages name it: "verify command", "evaluate command".
+    what: &'a str,
+    /// Environment variable set to `1` for the command.
+    marker: &'a str,
+    timeout_secs: u64,
+}
+
+/// `PATH` for the gate's commands: the server's own, plus `~/.local/bin` where
+/// the harness tools are installed (a daemon often starts without it).
+fn search_path(home: Option<OsString>, path: Option<OsString>) -> Option<OsString> {
+    let local_bin = PathBuf::from(home?).join(".local/bin");
+    let mut dirs: Vec<PathBuf> = path
+        .as_deref()
+        .map(|path| std::env::split_paths(path).collect())
+        .unwrap_or_default();
+    if !dirs.contains(&local_bin) {
+        dirs.push(local_bin);
+    }
+    std::env::join_paths(dirs).ok()
+}
+
+/// Run a goal command in the project root with stdout and stderr going to
+/// `output_path` (so a long run can be followed with `tail -f`). `None` when
 /// cancelled.
-fn run_verify(goal: &Goal, output_path: &Path, cancel: &AtomicBool) -> Option<VerifyRun> {
+fn run_command(
+    root: &Path,
+    spec: &CommandSpec,
+    output_path: &Path,
+    cancel: &AtomicBool,
+) -> Option<CommandRun> {
     let started = Instant::now();
-    let finish = |exit_code, timed_out, tail: String| VerifyRun {
+    let finish = |exit_code, timed_out, tail: String| CommandRun {
         exit_code,
         timed_out,
         seconds: (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
-        timeout_secs: goal.timeout_secs,
+        timeout_secs: spec.timeout_secs,
         tail,
     };
     let spawn = |shell: &str| -> std::io::Result<std::process::Child> {
@@ -336,15 +627,21 @@ fn run_verify(goal: &Goal, output_path: &Path, cancel: &AtomicBool) -> Option<Ve
         let mut command = Command::new(shell);
         command
             .arg("-c")
-            .arg(&goal.verify)
-            .current_dir(&goal.root)
-            .env("JCODE_GOAL_VERIFY", "1")
+            .arg(spec.command)
+            .current_dir(root)
+            .env(spec.marker, "1")
+            // The harness runs these, not an agent session: its tools tell the
+            // two apart by this variable.
+            .env_remove("JCODE_SESSION_ID")
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
             .stderr(output);
+        if let Some(path) = search_path(std::env::var_os("HOME"), std::env::var_os("PATH")) {
+            command.env("PATH", path);
+        }
         #[cfg(unix)]
         {
-            // Own process group, so a timeout can stop everything the check started.
+            // Own process group, so a timeout can stop everything the command started.
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
@@ -356,11 +653,11 @@ fn run_verify(goal: &Goal, output_path: &Path, cancel: &AtomicBool) -> Option<Ve
             return Some(finish(
                 Some(127),
                 false,
-                format!("could not start the verify command: {error}"),
+                format!("could not start the {}: {error}", spec.what),
             ));
         }
     };
-    let deadline = started + Duration::from_secs(goal.timeout_secs);
+    let deadline = started + Duration::from_secs(spec.timeout_secs);
     let mut pause = Duration::from_millis(5);
     loop {
         match child.try_wait() {
@@ -373,7 +670,7 @@ fn run_verify(goal: &Goal, output_path: &Path, cancel: &AtomicBool) -> Option<Ve
                 return Some(finish(
                     None,
                     false,
-                    format!("could not wait for the verify command: {error}"),
+                    format!("could not wait for the {}: {error}", spec.what),
                 ));
             }
         }
@@ -388,8 +685,8 @@ fn run_verify(goal: &Goal, output_path: &Path, cancel: &AtomicBool) -> Option<Ve
                 tail.push('\n');
             }
             tail.push_str(&format!(
-                "(the verify command timed out after {}s and was stopped)",
-                goal.timeout_secs
+                "(the {} timed out after {}s and was stopped)",
+                spec.what, spec.timeout_secs
             ));
             return Some(finish(None, true, tail));
         }
@@ -450,13 +747,15 @@ fn append_log(
     harness: &Path,
     at: &str,
     session: &str,
-    run: &VerifyRun,
+    stage: &str,
+    run: &CommandRun,
     outcome: &str,
     print: &str,
 ) {
     let line = json!({
         "at": at,
         "session": session,
+        "stage": stage,
         "outcome": outcome,
         "exit_code": run.exit_code,
         "timed_out": run.timed_out,

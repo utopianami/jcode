@@ -291,10 +291,10 @@ fn goal_this_session_set_in_another_project_is_found_through_the_registry() {
     .unwrap();
     let cancel = AtomicBool::new(false);
 
-    let mine = evaluate_in(session_dir.path(), "s1", &cancel, Some(&registry));
+    let mine = evaluate_in(session_dir.path(), "s1", &cancel, Some(&registry), &|_| {});
     assert!(matches!(mine, GateOutcome::Failed { .. }), "{mine:?}");
     // Another session in that same folder is not bound by it.
-    let other = evaluate_in(session_dir.path(), "s2", &cancel, Some(&registry));
+    let other = evaluate_in(session_dir.path(), "s2", &cancel, Some(&registry), &|_| {});
     assert_eq!(other, GateOutcome::NotApplicable);
 }
 
@@ -308,8 +308,7 @@ fn a_user_set_goal_elsewhere_does_not_bind_unrelated_sessions() {
         session_dir.path(),
         "s1",
         &AtomicBool::new(false),
-        Some(&registry),
-    );
+        Some(&registry), &|_| {});
     assert_eq!(outcome, GateOutcome::NotApplicable);
 }
 
@@ -377,4 +376,223 @@ fn stalled_notice_tells_the_user_what_to_do() {
     assert!(notice.contains("answer must be 42"));
     assert!(notice.contains("goal pause"));
     assert_eq!(log_lines(dir.path()).last().unwrap()["outcome"], "stalled");
+}
+
+// ---------- Independent evaluation after the verify command passes ----------
+
+fn project_with(extra: serde_json::Value) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join(".harness")).unwrap();
+    let mut goal = serde_json::json!({
+        "goal": "answer must be 42",
+        "verify": "echo verify ok",
+        "verify_timeout_seconds": 20,
+        "status": "active",
+        "set_by": "user",
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        goal[key] = value.clone();
+    }
+    fs::write(dir.path().join(".harness/goal.json"), goal.to_string()).unwrap();
+    dir
+}
+
+#[test]
+fn accepted_evaluation_marks_the_goal_done() {
+    let dir = project_with(serde_json::json!({"evaluate": "echo looks right"}));
+    let outcome = evaluate(dir.path(), "s1");
+    let GateOutcome::Passed { notice } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(notice.contains("evaluation"), "{notice}");
+    assert_eq!(goal_status(dir.path()), "done");
+    let log = log_lines(dir.path());
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0]["stage"], "verify");
+    assert_eq!(log[0]["outcome"], "passed");
+    assert_eq!(log[1]["stage"], "evaluate");
+    assert_eq!(log[1]["outcome"], "accepted");
+}
+
+#[test]
+fn rejected_evaluation_keeps_the_goal_open_and_tells_the_model_why() {
+    let dir = project_with(
+        serde_json::json!({"evaluate": "echo 'R1 not met: report.md is missing'; exit 1"}),
+    );
+    let outcome = evaluate(dir.path(), "s1");
+    let GateOutcome::Failed { message, notice } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(message.starts_with(EVALUATION_FAILED_PREFIX), "{message}");
+    assert!(message.contains("R1 not met: report.md is missing"));
+    assert!(message.contains("answer must be 42"));
+    assert!(notice.contains("evaluation"), "{notice}");
+    assert_eq!(goal_status(dir.path()), "active");
+    assert_eq!(log_lines(dir.path())[1]["outcome"], "rejected");
+}
+
+#[test]
+fn evaluation_does_not_run_while_verify_fails() {
+    let dir = project_with(serde_json::json!({"verify": "exit 1", "evaluate": "touch evaluated"}));
+    let outcome = evaluate(dir.path(), "s1");
+    let GateOutcome::Failed { message, .. } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(message.starts_with(VERIFY_FAILED_PREFIX));
+    assert!(!dir.path().join("evaluated").exists());
+}
+
+#[test]
+fn repeated_rejections_stop_and_hand_over_to_the_user() {
+    let dir = project_with(serde_json::json!({"evaluate": "echo not good enough; exit 1"}));
+    for _ in 1..MAX_EVALUATION_REJECTIONS {
+        assert!(matches!(
+            evaluate(dir.path(), "s1"),
+            GateOutcome::Failed { .. }
+        ));
+    }
+    let outcome = evaluate(dir.path(), "s1");
+    let GateOutcome::Stalled { notice } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(notice.contains("evaluat"), "{notice}");
+    assert!(notice.contains("not good enough"));
+    assert_eq!(goal_status(dir.path()), "active");
+}
+
+#[test]
+fn user_turn_resets_the_rejection_count() {
+    let dir = project_with(serde_json::json!({"evaluate": "echo no; exit 1"}));
+    for _ in 1..MAX_EVALUATION_REJECTIONS {
+        evaluate(dir.path(), "s1");
+    }
+    note_user_turn(dir.path(), "s1");
+    assert!(matches!(
+        evaluate(dir.path(), "s1"),
+        GateOutcome::Failed { .. }
+    ));
+}
+
+#[test]
+fn evaluator_that_cannot_run_stops_without_marking_done() {
+    // Exit codes other than 0 (accept) and 1 (reject) mean "could not evaluate".
+    let dir = project_with(serde_json::json!({"evaluate": "echo not logged in; exit 2"}));
+    let outcome = evaluate(dir.path(), "s1");
+    let GateOutcome::Stalled { notice } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(notice.contains("could not"), "{notice}");
+    assert!(notice.contains("not logged in"));
+    assert_eq!(goal_status(dir.path()), "active");
+    assert_eq!(log_lines(dir.path())[1]["outcome"], "unavailable");
+}
+
+#[test]
+fn evaluation_timeout_counts_as_unavailable() {
+    let dir = project_with(
+        serde_json::json!({"evaluate": "sleep 30", "evaluate_timeout_seconds": 1}),
+    );
+    let started = Instant::now();
+    let outcome = evaluate(dir.path(), "s1");
+    assert!(matches!(outcome, GateOutcome::Stalled { .. }), "{outcome:?}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(goal_status(dir.path()), "active");
+}
+
+#[test]
+fn cancel_during_evaluation_changes_nothing() {
+    let dir = project_with(serde_json::json!({"evaluate": "sleep 30"}));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        flag.store(true, Ordering::Relaxed);
+    });
+    let started = Instant::now();
+    let outcome = evaluate_with_cancel(dir.path(), "s1", &cancel);
+    stopper.join().unwrap();
+    assert_eq!(outcome, GateOutcome::NotApplicable);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(goal_status(dir.path()), "active");
+}
+
+#[test]
+fn progress_is_reported_before_the_evaluation_starts() {
+    let dir = project_with(serde_json::json!({"evaluate": "echo fine"}));
+    let seen = Mutex::new(Vec::new());
+    let outcome = evaluate_with_progress(dir.path(), "s1", &AtomicBool::new(false), &|text| {
+        seen.lock().unwrap().push(text)
+    });
+    assert!(matches!(outcome, GateOutcome::Passed { .. }));
+    let seen = seen.into_inner().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].contains("independent evaluation"), "{seen:?}");
+}
+
+#[test]
+fn commands_run_as_the_harness_not_as_an_agent_session() {
+    // The harness tools refuse user-only actions when this variable is set, and the
+    // evaluator must not look like the working agent.
+    let dir = project_with(serde_json::json!({
+        "verify": "test -z \"${JCODE_SESSION_ID:-}\"",
+        "evaluate": "test -z \"${JCODE_SESSION_ID:-}\" && test \"$JCODE_GOAL_EVALUATE\" = 1",
+    }));
+    let outcome = evaluate(dir.path(), "s1");
+    assert!(matches!(outcome, GateOutcome::Passed { .. }), "{outcome:?}");
+}
+
+#[test]
+fn search_path_includes_the_users_local_bin() {
+    let path = search_path(Some("/home/me".into()), Some("/usr/bin:/bin".into())).unwrap();
+    assert_eq!(path.to_str().unwrap(), "/usr/bin:/bin:/home/me/.local/bin");
+    let same = search_path(Some("/home/me".into()), Some("/home/me/.local/bin:/bin".into())).unwrap();
+    assert_eq!(same.to_str().unwrap(), "/home/me/.local/bin:/bin");
+}
+
+// ---------- Keeping the goal and the requirements in front of the model ----------
+
+#[test]
+fn requirements_are_repeated_in_failure_messages() {
+    let dir = project_with(serde_json::json!({
+        "verify": "exit 1",
+        "requirements": [
+            {"id": "R1", "text": "write report.md"},
+            {"id": "R2", "text": "use every item of answers.json"},
+        ],
+    }));
+    let GateOutcome::Failed { message, .. } = evaluate(dir.path(), "s1") else {
+        panic!("expected a failure");
+    };
+    assert!(message.contains("R1: write report.md"), "{message}");
+    assert!(message.contains("R2: use every item of answers.json"));
+}
+
+#[test]
+fn repeated_identical_failure_asks_for_a_different_approach() {
+    let dir = project_with(serde_json::json!({"verify": "echo same error; exit 1"}));
+    for round in 1..MAX_SAME_FAILURES {
+        let GateOutcome::Failed { message, .. } = evaluate(dir.path(), "s1") else {
+            panic!("expected a failure in round {round}");
+        };
+        assert_eq!(
+            message.contains("different approach"),
+            round >= CHANGE_APPROACH_AFTER,
+            "round {round}: {message}"
+        );
+    }
+}
+
+// ---------- Waiting before retrying a turn that ended in an error ----------
+
+#[test]
+fn error_retry_waits_grow_and_end_within_six_hours() {
+    let delays: Vec<u64> = (0..)
+        .map_while(error_retry_delay)
+        .map(|d| d.as_secs())
+        .collect();
+    assert_eq!(&delays[..6], &[60, 120, 300, 600, 1200, 1800]);
+    assert!(delays.windows(2).all(|pair| pair[0] <= pair[1]));
+    let total: u64 = delays.iter().sum();
+    assert!(total <= 6 * 3600, "{total}");
+    assert!(total >= 5 * 3600, "{total}");
 }
