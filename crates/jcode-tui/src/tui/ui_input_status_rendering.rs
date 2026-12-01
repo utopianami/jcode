@@ -728,6 +728,11 @@ pub(in super::super) fn build_notification_spans(app: &dyn TuiState) -> Vec<Span
         ));
     }
 
+    if let Some(goal) = crate::tui::project_goal::goal_span(app.working_dir().as_deref()) {
+        push_sep(&mut spans);
+        spans.push(goal);
+    }
+
     if let Some(notice) = app.status_notice() {
         push_sep(&mut spans);
         spans.push(Span::styled(

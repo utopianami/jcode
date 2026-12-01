@@ -4776,6 +4776,7 @@ dependencies = [
  "jcode-fuzzy",
  "jcode-logging",
  "jcode-productivity-core",
+ "jcode-project-control",
  "jcode-provider-core",
  "jcode-selfdev-types",
  "jcode-session-types",

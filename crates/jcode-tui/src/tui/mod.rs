@@ -59,6 +59,7 @@ pub mod login_picker;
 pub mod markdown;
 mod memory_profile;
 pub mod mermaid;
+mod project_goal;
 pub mod permissions {
     pub use jcode_tui_permissions::*;
 }

@@ -596,3 +596,86 @@ fn error_retry_waits_grow_and_end_within_six_hours() {
     assert!(total <= 6 * 3600, "{total}");
     assert!(total >= 5 * 3600, "{total}");
 }
+
+// ---------- One line about the goal for the screen ----------
+
+#[test]
+fn no_goal_means_nothing_to_show() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(goal_display(dir.path()), None);
+}
+
+#[test]
+fn open_goal_is_shown_with_its_requirement_count() {
+    let dir = project_with(serde_json::json!({
+        "verify": "exit 1",
+        "requirements": [{"id": "R1", "text": "a"}, {"id": "R2", "text": "b"}],
+    }));
+    let nested = dir.path().join("src");
+    fs::create_dir_all(&nested).unwrap();
+    let shown = goal_display(&nested).unwrap();
+    assert_eq!(shown.state, GoalState::Active);
+    assert!(shown.text.contains("answer must be 42"), "{}", shown.text);
+    assert!(shown.text.contains("2 requirements"), "{}", shown.text);
+    assert!(!shown.text.contains("failed"), "{}", shown.text);
+}
+
+#[test]
+fn failed_checks_are_counted_on_screen() {
+    let dir = project("echo nope; exit 1", "active");
+    evaluate(dir.path(), "s1");
+    evaluate(dir.path(), "s1");
+    let shown = goal_display(dir.path()).unwrap();
+    assert_eq!(shown.state, GoalState::Active);
+    assert!(shown.text.contains("check failed ×2"), "{}", shown.text);
+}
+
+#[test]
+fn a_stopped_gate_is_shown_until_the_user_speaks() {
+    let dir = project("echo nope; exit 1", "active");
+    for _ in 0..MAX_SAME_FAILURES {
+        evaluate(dir.path(), "s1");
+    }
+    let shown = goal_display(dir.path()).unwrap();
+    assert_eq!(shown.state, GoalState::Stopped);
+    assert!(shown.text.contains("needs you"), "{}", shown.text);
+    note_user_turn(dir.path(), "s1");
+    assert_eq!(goal_display(dir.path()).unwrap().state, GoalState::Active);
+}
+
+#[test]
+fn evaluator_rejections_and_outages_are_shown() {
+    let dir = project_with(serde_json::json!({"evaluate": "exit 1"}));
+    evaluate(dir.path(), "s1");
+    let shown = goal_display(dir.path()).unwrap();
+    assert_eq!(shown.state, GoalState::Active);
+    assert!(shown.text.contains("evaluator rejected ×1"), "{}", shown.text);
+
+    let dir = project_with(serde_json::json!({"evaluate": "exit 2"}));
+    evaluate(dir.path(), "s1");
+    assert_eq!(goal_display(dir.path()).unwrap().state, GoalState::Stopped);
+}
+
+#[test]
+fn paused_and_recently_done_goals_are_shown_old_done_goals_are_not() {
+    let dir = project("true", "paused");
+    assert_eq!(goal_display(dir.path()).unwrap().state, GoalState::Paused);
+
+    let dir = project("true", "active");
+    evaluate(dir.path(), "s1");
+    assert_eq!(goal_display(dir.path()).unwrap().state, GoalState::Done);
+    let file = fs::File::options()
+        .write(true)
+        .open(dir.path().join(".harness/goal.json"))
+        .unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(2 * 3600))
+        .unwrap();
+    assert_eq!(goal_display(dir.path()), None);
+}
+
+#[test]
+fn long_goal_text_is_cut_for_the_screen() {
+    let dir = project_with(serde_json::json!({"goal": "word ".repeat(60)}));
+    let shown = goal_display(dir.path()).unwrap();
+    assert!(shown.text.chars().count() < 90, "{}", shown.text);
+}

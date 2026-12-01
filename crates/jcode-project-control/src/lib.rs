@@ -338,6 +338,7 @@ fn evaluate_in(
                 "same_failures": same,
                 "total_failures": total,
                 "evaluation_rejections": count(&previous, "evaluation_rejections"),
+                "stopped": same >= MAX_SAME_FAILURES || total >= MAX_TOTAL_FAILURES,
                 "updated_at": now,
             })
         ),
@@ -445,6 +446,20 @@ fn evaluation_outcome(
     }
     if judged.exit_code != Some(EVALUATE_REJECTED) || judged.timed_out {
         append_log(harness, now, session, "evaluate", judged, "unavailable", "");
+        let _ = write_atomic(
+            &harness.join(STATE_FILE),
+            &format!(
+                "{}\n",
+                json!({
+                    "fingerprint": "",
+                    "same_failures": 0,
+                    "total_failures": count(previous, "total_failures"),
+                    "evaluation_rejections": count(previous, "evaluation_rejections"),
+                    "stopped": true,
+                    "updated_at": now,
+                })
+            ),
+        );
         return GateOutcome::Stalled {
             notice: format!(
                 "The goal check passed, but the independent evaluation could not run ({}). \
@@ -469,6 +484,7 @@ fn evaluation_outcome(
                 "same_failures": 0,
                 "total_failures": total,
                 "evaluation_rejections": rejections,
+                "stopped": rejections >= MAX_EVALUATION_REJECTIONS || total >= MAX_TOTAL_FAILURES,
                 "updated_at": now,
             })
         ),
@@ -537,6 +553,88 @@ fn mark_done(harness: &Path, goal_value: &mut Value, now: &str) -> std::io::Resu
 pub fn note_user_turn(cwd: &Path, session: &str) {
     if let Some(goal) = active_goal(cwd, session) {
         let _ = fs::remove_file(goal.root.join(HARNESS_DIR).join(STATE_FILE));
+    }
+}
+
+/// Where a goal stands, for a status line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoalState {
+    /// Open: the gate checks it whenever the session is about to stop.
+    Active,
+    /// Open, but the gate stopped pushing and waits for the user.
+    Stopped,
+    Paused,
+    /// Finished within the last hour.
+    Done,
+}
+
+/// One line about the project goal, for a status line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoalDisplay {
+    pub state: GoalState,
+    pub text: String,
+}
+
+/// How long a finished goal stays on screen.
+const SHOW_DONE_FOR: Duration = Duration::from_secs(3600);
+
+/// The goal of the project `cwd` is in, summed up for a status line: what it
+/// is, and how the checks are going. `None` without a goal, and for a goal
+/// that was finished a while ago. Reads a few small files, so cache the result
+/// rather than calling it on every frame.
+pub fn goal_display(cwd: &Path) -> Option<GoalDisplay> {
+    let root = cwd
+        .ancestors()
+        .find(|dir| dir.join(HARNESS_DIR).join(GOAL_FILE).is_file())?;
+    let harness = root.join(HARNESS_DIR);
+    let goal_file = harness.join(GOAL_FILE);
+    let value = read_json(&goal_file)?;
+    let goal = one_line(value.get("goal").and_then(Value::as_str).unwrap_or(""), 48);
+    match value.get("status").and_then(Value::as_str)? {
+        "done" => {
+            let age = fs::metadata(&goal_file).ok()?.modified().ok()?.elapsed();
+            // A clock that went backwards reads as "just now".
+            (age.unwrap_or_default() < SHOW_DONE_FOR).then(|| GoalDisplay {
+                state: GoalState::Done,
+                text: format!("goal done: {goal}"),
+            })
+        }
+        "paused" => Some(GoalDisplay {
+            state: GoalState::Paused,
+            text: format!("goal paused: {goal}"),
+        }),
+        "active" => {
+            let state = read_json(&harness.join(STATE_FILE)).unwrap_or(Value::Null);
+            let rejections = count(&state, "evaluation_rejections");
+            let failures = count(&state, "total_failures").saturating_sub(rejections);
+            let requirements = value
+                .get("requirements")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let mut text = format!("goal: {goal}");
+            if requirements > 0 {
+                text.push_str(&format!(" · {requirements} requirements"));
+            }
+            if failures > 0 {
+                text.push_str(&format!(" · check failed ×{failures}"));
+            }
+            if rejections > 0 {
+                text.push_str(&format!(" · evaluator rejected ×{rejections}"));
+            }
+            let stopped = state.get("stopped").and_then(Value::as_bool) == Some(true);
+            if stopped {
+                text.push_str(" · stopped, needs you");
+            }
+            Some(GoalDisplay {
+                state: if stopped {
+                    GoalState::Stopped
+                } else {
+                    GoalState::Active
+                },
+                text,
+            })
+        }
+        _ => None,
     }
 }
 

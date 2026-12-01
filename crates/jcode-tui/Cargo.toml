@@ -75,6 +75,7 @@ jcode-build-meta = { path = "../jcode-build-meta" }
 jcode-logging = { path = "../jcode-logging" }
 jcode-core = { path = "../jcode-core" }
 jcode-fuzzy = { path = "../jcode-fuzzy" }
+jcode-project-control = { path = "../jcode-project-control" }
 jcode-config-types = { path = "../jcode-config-types" }
 jcode-selfdev-types = { path = "../jcode-selfdev-types" }
 jcode-session-types = { path = "../jcode-session-types" }
