@@ -15,6 +15,8 @@ use tokio::sync::mpsc;
 struct ClaimsDoneProvider {
     prompts: Arc<Mutex<Vec<String>>>,
     fix: Option<(usize, PathBuf)>,
+    /// The first this-many requests fail the way a usage limit does.
+    fail_first: usize,
 }
 
 #[async_trait::async_trait]
@@ -47,6 +49,9 @@ impl Provider for ClaimsDoneProvider {
             prompts.push(last_user_text);
             prompts.len()
         };
+        if call <= self.fail_first {
+            anyhow::bail!("provider overloaded, try again later (test)");
+        }
         if let Some((fix_on_call, file)) = &self.fix
             && call >= *fix_on_call
         {
@@ -98,20 +103,24 @@ impl TestHome {
 
     /// A project folder with an active goal whose check is "fixed.txt exists".
     fn project(&self) -> PathBuf {
+        self.project_with(serde_json::json!({}))
+    }
+
+    /// [`Self::project`] with some goal fields replaced or added.
+    fn project_with(&self, extra: serde_json::Value) -> PathBuf {
         let project = self.home.path().join("project");
         std::fs::create_dir_all(project.join(".harness")).unwrap();
-        std::fs::write(
-            project.join(".harness/goal.json"),
-            serde_json::json!({
-                "goal": "fixed.txt must exist",
-                "verify": "test -f fixed.txt || { echo 'fixed.txt is missing'; exit 1; }",
-                "verify_timeout_seconds": 30,
-                "status": "active",
-                "set_by": "user",
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let mut goal = serde_json::json!({
+            "goal": "fixed.txt must exist",
+            "verify": "test -f fixed.txt || { echo 'fixed.txt is missing'; exit 1; }",
+            "verify_timeout_seconds": 30,
+            "status": "active",
+            "set_by": "user",
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            goal[key] = value.clone();
+        }
+        std::fs::write(project.join(".harness/goal.json"), goal.to_string()).unwrap();
         project
     }
 }
@@ -362,4 +371,138 @@ async fn swarm_lane_workers_are_not_held_to_the_project_goal() {
             .iter()
             .all(|prompt| !prompt.contains(jcode_project_control::VERIFY_FAILED_PREFIX))
     );
+}
+
+#[tokio::test]
+async fn work_the_evaluator_rejects_comes_back_until_it_is_accepted() {
+    let home = TestHome::new();
+    // The command check passes from the start. What is missing is something only
+    // the evaluator looks at.
+    let project = home.project_with(serde_json::json!({
+        "verify": "true",
+        "evaluate": "test -f fixed.txt || { echo 'R1 not met: fixed.txt is missing'; exit 1; }",
+        "requirements": [{"id": "R1", "text": "write fixed.txt"}],
+    }));
+    let provider = ClaimsDoneProvider {
+        fix: Some((2, project.join("fixed.txt"))),
+        ..Default::default()
+    };
+    let mut agent = agent_in(&project, &provider);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    run_followups(&mut agent, tx).await.unwrap();
+
+    let prompts = provider.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2, "pushed until the evaluator accepted");
+    for prompt in &prompts {
+        assert!(
+            prompt.contains(jcode_project_control::EVALUATION_FAILED_PREFIX),
+            "{prompt}"
+        );
+        assert!(prompt.contains("R1 not met: fixed.txt is missing"));
+        assert!(prompt.contains("R1: write fixed.txt"));
+    }
+    assert_eq!(goal_status(&project), "done");
+    let notices = notices(&mut rx);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("running the independent evaluation")),
+        "{notices:?}"
+    );
+    assert!(notices.iter().any(|n| n.contains("rejected the result")));
+    assert!(notices.iter().any(|n| n.contains("accepted the result")));
+}
+
+#[tokio::test]
+async fn a_pushed_turn_that_ends_in_an_error_is_retried_after_a_wait() {
+    let home = TestHome::new();
+    let project = home.project();
+    // The first request fails like an overloaded provider. The second one works
+    // and does the job.
+    let provider = ClaimsDoneProvider {
+        fix: Some((2, project.join("fixed.txt"))),
+        fail_first: 1,
+        ..Default::default()
+    };
+    let mut agent = agent_in(&project, &provider);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    run_followups(&mut agent, tx).await.unwrap();
+
+    assert_eq!(provider.prompts.lock().unwrap().len(), 2);
+    assert_eq!(goal_status(&project), "done");
+    let notices = notices(&mut rx);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("provider overloaded") && n.contains("retries in")),
+        "{notices:?}"
+    );
+    // The failed attempt is not sent twice: one push, then the retry of that push.
+    let pushes = agent
+        .messages()
+        .iter()
+        .filter(|message| {
+            message.content.iter().any(|block| {
+                matches!(block, ContentBlock::Text { text, .. }
+                    if text.contains(jcode_project_control::VERIFY_FAILED_PREFIX))
+            })
+        })
+        .count();
+    assert_eq!(pushes, 1);
+    // One failed check and the pass. The error did not count as a failed check.
+    assert_eq!(verify_runs(&project), 2);
+}
+
+#[tokio::test]
+async fn error_retries_end_and_the_error_reaches_the_user() {
+    let home = TestHome::new();
+    let project = home.project();
+    let provider = ClaimsDoneProvider {
+        fail_first: usize::MAX,
+        ..Default::default()
+    };
+    let mut agent = agent_in(&project, &provider);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    let result = run_followups(&mut agent, tx).await;
+
+    assert!(result.is_err());
+    let retries = (0..)
+        .map_while(jcode_project_control::error_retry_delay)
+        .count();
+    assert_eq!(provider.prompts.lock().unwrap().len(), 1 + retries);
+    assert_eq!(goal_status(&project), "active");
+    let notices = notices(&mut rx);
+    assert!(
+        notices.iter().any(|n| n.contains("giving up")),
+        "{notices:?}"
+    );
+    assert_eq!(verify_runs(&project), 1);
+}
+
+#[tokio::test]
+async fn errors_are_not_retried_without_an_active_goal() {
+    let home = TestHome::new();
+    let elsewhere = home.home.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let provider = ClaimsDoneProvider {
+        fail_first: usize::MAX,
+        ..Default::default()
+    };
+    let mut agent = agent_in(&elsewhere, &provider);
+    let lease = agent.claim_server_turn().unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    let result = super::retry_after_error(
+        &mut agent,
+        &lease,
+        Err(anyhow::anyhow!("provider overloaded")),
+        &tx,
+    )
+    .await;
+
+    assert!(result.is_err());
+    assert!(provider.prompts.lock().unwrap().is_empty());
 }

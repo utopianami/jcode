@@ -597,6 +597,8 @@ pub(super) async fn run_reserved_followups(
             event_tx.clone(),
         )
         .await;
+        // With an open project goal, ride out provider errors instead of pausing.
+        let result = super::project_gate::retry_after_error(agent, lease, result, &event_tx).await;
         if let Err(error) = &result {
             update_state(&session_id, |state| {
                 state.policy.disable();

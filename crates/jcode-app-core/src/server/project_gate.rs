@@ -6,6 +6,10 @@
 //!
 //! [`push_if_unverified`] is called by the daemon continuation loop at the
 //! point where it would otherwise let the session go idle.
+//!
+//! [`retry_after_error`] keeps a turn the daemon started itself alive across
+//! provider errors (usage limits, outages): nobody is watching at night, and
+//! without it the session would sit idle with the goal still open.
 
 use crate::{agent::Agent, protocol::ServerEvent};
 use anyhow::Result;
@@ -18,6 +22,10 @@ use std::{
     },
 };
 use tokio::sync::mpsc;
+
+/// The retry wait is slept in slices of this length so a stop request or a new
+/// user message is noticed quickly.
+const RETRY_WAIT_SLICE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Stops the verify command if the turn task is dropped while it runs.
 struct CancelOnDrop(Arc<AtomicBool>);
@@ -39,6 +47,19 @@ fn notify(event_tx: &mpsc::UnboundedSender<ServerEvent>, message: String) {
         },
         message,
     });
+}
+
+/// Tell the user outside the TUI as well (Telegram, Discord: whatever channels
+/// the config enables). Used when the gate stops pushing or the goal is done,
+/// which is when someone away from the screen wants to know.
+fn alert_user(goal: &jcode_project_control::Goal, text: &str) {
+    let project = goal
+        .root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| goal.root.display().to_string());
+    crate::channel::ChannelRegistry::from_config(&crate::config::config().safety)
+        .send_all(&format!("jcode goal [{project}]\n{text}"));
 }
 
 /// The session and folder the gate works with. Child sessions and swarm lane
@@ -91,8 +112,11 @@ pub(super) async fn push_if_unverified(
     let _cancel_on_drop = CancelOnDrop(cancel.clone());
     let outcome = {
         let session_id = session_id.clone();
+        let progress_tx = event_tx.clone();
         tokio::task::spawn_blocking(move || {
-            jcode_project_control::evaluate_with_cancel(&cwd, &session_id, &cancel)
+            jcode_project_control::evaluate_with_progress(&cwd, &session_id, &cancel, &|line| {
+                notify(&progress_tx, line)
+            })
         })
         .await?
     };
@@ -100,6 +124,7 @@ pub(super) async fn push_if_unverified(
         GateOutcome::NotApplicable => Ok(false),
         GateOutcome::Passed { notice } => {
             crate::logging::info(&format!("PROJECT_GATE session={session_id} outcome=passed"));
+            alert_user(&goal, &notice);
             notify(event_tx, notice);
             Ok(false)
         }
@@ -107,6 +132,7 @@ pub(super) async fn push_if_unverified(
             crate::logging::info(&format!(
                 "PROJECT_GATE session={session_id} outcome=stalled"
             ));
+            alert_user(&goal, &notice);
             notify(event_tx, notice);
             Ok(false)
         }
@@ -136,17 +162,121 @@ pub(super) async fn push_if_unverified(
                     Some(crate::session::StoredDisplayRole::System),
                 )
                 .await;
-            super::turn_failover::retry_turn_with_server_failover(
+            let result = super::turn_failover::retry_turn_with_server_failover(
                 agent,
                 lease,
                 result,
                 None,
                 event_tx.clone(),
             )
-            .await?;
+            .await;
+            retry_after_error(agent, lease, result, event_tx).await?;
             Ok(true)
         }
     }
+}
+
+/// Given the result of a turn the daemon started on its own (a continuation
+/// or a gate push), wait and run it again while it keeps ending in an error
+/// and the project goal is still open.
+///
+/// The waits come from [`jcode_project_control::error_retry_delay`]: short at
+/// first, then every half hour, about six hours in total, so a usage limit that
+/// resets overnight is ridden out. Returns the last result. Without an active
+/// goal, or once the user stops the session, the result is passed through
+/// untouched.
+pub(super) async fn retry_after_error(
+    agent: &mut Agent,
+    lease: &crate::agent::TurnLease,
+    mut result: Result<()>,
+    event_tx: &mpsc::UnboundedSender<ServerEvent>,
+) -> Result<()> {
+    let mut attempt = 0;
+    while let Err(error) = &result {
+        let Some((session_id, cwd)) = gated_session(agent) else {
+            break;
+        };
+        let may_continue = |agent: &Agent| {
+            !agent.graceful_shutdown_signal().is_set()
+                && super::runtime_ssh_loops::continuation_allowed(&session_id)
+                && agent.validate_server_turn(lease).is_ok()
+        };
+        if !may_continue(agent) {
+            break;
+        }
+        let Some(goal) = jcode_project_control::active_goal(&cwd, &session_id) else {
+            break;
+        };
+        let error = crate::util::format_error_chain(error);
+        let Some(delay) = jcode_project_control::error_retry_delay(attempt) else {
+            crate::logging::info(&format!(
+                "PROJECT_GATE session={session_id} outcome=error action=give_up attempts={attempt}"
+            ));
+            let notice = format!(
+                "The turn kept ending in an error ({attempt} retries over about six hours), so the harness is giving up.                  The goal is still open: {}\nLast error: {error}\nSend a message to continue.",
+                goal.text
+            );
+            alert_user(&goal, &notice);
+            notify(event_tx, notice);
+            break;
+        };
+        crate::logging::info(&format!(
+            "PROJECT_GATE session={session_id} outcome=error action=retry attempt={attempt} wait_secs={}",
+            delay.as_secs()
+        ));
+        notify(
+            event_tx,
+            format!(
+                "The turn stopped on an error: {error}\nThe project goal is still open, so the harness retries in {} min (retry {}). Press Esc to stop.",
+                delay.as_secs().div_ceil(60),
+                attempt + 1
+            ),
+        );
+        // Wake early when the user typed something or asked the session to stop.
+        // Tests do not sit through the real schedule.
+        let wait_until =
+            tokio::time::Instant::now() + if cfg!(test) { delay / 100_000 } else { delay };
+        while tokio::time::Instant::now() < wait_until {
+            if agent.has_soft_interrupts() || !may_continue(agent) {
+                break;
+            }
+            tokio::time::sleep(RETRY_WAIT_SLICE.min(wait_until - tokio::time::Instant::now()))
+                .await;
+        }
+        if !may_continue(agent) || jcode_project_control::active_goal(&cwd, &session_id).is_none() {
+            break;
+        }
+        attempt += 1;
+        // Nothing came back from the model: run the same request again instead of
+        // stacking a copy of it. After a partial reply, ask it to carry on.
+        let retried = if agent.last_message_role() == Some(crate::message::Role::User) {
+            agent
+                .continue_turn_after_failover(lease, None, event_tx.clone())
+                .await
+        } else {
+            agent
+                .run_reserved_streaming_mpsc(
+                    lease,
+                    &format!(
+                        "The previous turn stopped on an error ({error}). Continue from where you left off."
+                    ),
+                    Vec::new(),
+                    None,
+                    event_tx.clone(),
+                    Some(crate::session::StoredDisplayRole::System),
+                )
+                .await
+        };
+        result = super::turn_failover::retry_turn_with_server_failover(
+            agent,
+            lease,
+            retried,
+            None,
+            event_tx.clone(),
+        )
+        .await;
+    }
+    result
 }
 
 #[cfg(test)]
