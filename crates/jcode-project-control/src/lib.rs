@@ -54,6 +54,7 @@ const HARNESS_DIR: &str = ".harness";
 const GOAL_FILE: &str = "goal.json";
 const LOG_FILE: &str = "verify-log.jsonl";
 const STATE_FILE: &str = "gate-state.json";
+const WAITING_FILE: &str = "gate-waiting.json";
 const OUTPUT_FILE: &str = "verify-output.log";
 const EVALUATE_OUTPUT_FILE: &str = "evaluate-output.log";
 const DEFAULT_TIMEOUT_SECS: u64 = 900;
@@ -271,6 +272,8 @@ fn evaluate_in(
         return GateOutcome::NotApplicable;
     };
     let harness = goal.root.join(HARNESS_DIR);
+    // A real check is about to run: an earlier postponement is over.
+    let _ = fs::remove_file(harness.join(WAITING_FILE));
     let verify = CommandSpec {
         command: &goal.verify,
         what: "verify command",
@@ -318,7 +321,14 @@ fn evaluate_in(
         };
         let now = format_utc(now_secs());
         return evaluation_outcome(
-            &harness, &goal, &mut goal_value, &previous, session, &now, &run, &judged,
+            &harness,
+            &goal,
+            &mut goal_value,
+            &previous,
+            session,
+            &now,
+            &run,
+            &judged,
         );
     }
 
@@ -556,6 +566,29 @@ pub fn note_user_turn(cwd: &Path, session: &str) {
     }
 }
 
+/// The gate postponed its check because the session is waiting for running
+/// background work (`waiting_on`: task or worker ids). Recorded in
+/// `.harness/gate-waiting.json` so the status line and outside watchers can
+/// tell waiting from idling. The next check removes the record.
+pub fn note_waiting(cwd: &Path, session: &str, waiting_on: &[String]) {
+    let Some(goal) = active_goal(cwd, session) else {
+        return;
+    };
+    let path = goal.root.join(HARNESS_DIR).join(WAITING_FILE);
+    let ids = json!(waiting_on);
+    let since = read_json(&path)
+        .filter(|old| old.get("waiting_on") == Some(&ids))
+        .and_then(|old| old.get("since").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| format_utc(now_secs()));
+    let _ = write_atomic(
+        &path,
+        &format!(
+            "{}\n",
+            json!({"waiting_on": ids, "since": since, "session": session})
+        ),
+    );
+}
+
 /// Where a goal stands, for a status line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GoalState {
@@ -590,18 +623,26 @@ pub fn goal_display(cwd: &Path) -> Option<GoalDisplay> {
     let goal_file = harness.join(GOAL_FILE);
     let value = read_json(&goal_file)?;
     let goal = one_line(value.get("goal").and_then(Value::as_str).unwrap_or(""), 48);
+    // A goal that is one step of a larger plan says which step ("T2 2/5").
+    let step = value
+        .get("label")
+        .and_then(Value::as_str)
+        .map(|label| one_line(label, 24))
+        .filter(|label| !label.is_empty())
+        .map(|label| format!(" [{label}]"))
+        .unwrap_or_default();
     match value.get("status").and_then(Value::as_str)? {
         "done" => {
             let age = fs::metadata(&goal_file).ok()?.modified().ok()?.elapsed();
             // A clock that went backwards reads as "just now".
             (age.unwrap_or_default() < SHOW_DONE_FOR).then(|| GoalDisplay {
                 state: GoalState::Done,
-                text: format!("goal done: {goal}"),
+                text: format!("goal done{step}: {goal}"),
             })
         }
         "paused" => Some(GoalDisplay {
             state: GoalState::Paused,
-            text: format!("goal paused: {goal}"),
+            text: format!("goal paused{step}: {goal}"),
         }),
         "active" => {
             let state = read_json(&harness.join(STATE_FILE)).unwrap_or(Value::Null);
@@ -611,7 +652,7 @@ pub fn goal_display(cwd: &Path) -> Option<GoalDisplay> {
                 .get("requirements")
                 .and_then(Value::as_array)
                 .map_or(0, Vec::len);
-            let mut text = format!("goal: {goal}");
+            let mut text = format!("goal{step}: {goal}");
             if requirements > 0 {
                 text.push_str(&format!(" · {requirements} requirements"));
             }
@@ -624,6 +665,8 @@ pub fn goal_display(cwd: &Path) -> Option<GoalDisplay> {
             let stopped = state.get("stopped").and_then(Value::as_bool) == Some(true);
             if stopped {
                 text.push_str(" · stopped, needs you");
+            } else if harness.join(WAITING_FILE).is_file() {
+                text.push_str(" · waiting for background work");
             }
             Some(GoalDisplay {
                 state: if stopped {

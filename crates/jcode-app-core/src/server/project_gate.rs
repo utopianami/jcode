@@ -129,6 +129,7 @@ pub(super) async fn push_if_unverified(
     };
     let (awaited, unawaited) = running_work(todos);
     if !awaited.is_empty() {
+        jcode_project_control::note_waiting(&cwd, &session_id, &awaited);
         crate::logging::info(&format!(
             "PROJECT_GATE session={session_id} outcome=waiting running={}",
             awaited.len()

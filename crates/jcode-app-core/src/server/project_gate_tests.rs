@@ -569,6 +569,10 @@ async fn the_check_is_postponed_while_a_todo_waits_for_running_background_work()
         "nothing pushed"
     );
     assert_eq!(goal_status(&project), "active");
+    assert!(
+        project.join(".harness/gate-waiting.json").is_file(),
+        "the wait is on record for the status line and outside watchers"
+    );
     let notices = notices(&mut rx);
     assert!(
         notices
@@ -592,6 +596,7 @@ async fn the_check_is_postponed_while_a_todo_waits_for_running_background_work()
 
     assert_eq!(verify_runs(&project), 1);
     assert_eq!(goal_status(&project), "done");
+    assert!(!project.join(".harness/gate-waiting.json").exists());
 }
 
 #[tokio::test]

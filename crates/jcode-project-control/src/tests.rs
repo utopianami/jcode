@@ -308,7 +308,9 @@ fn a_user_set_goal_elsewhere_does_not_bind_unrelated_sessions() {
         session_dir.path(),
         "s1",
         &AtomicBool::new(false),
-        Some(&registry), &|_| {});
+        Some(&registry),
+        &|_| {},
+    );
     assert_eq!(outcome, GateOutcome::NotApplicable);
 }
 
@@ -489,12 +491,14 @@ fn evaluator_that_cannot_run_stops_without_marking_done() {
 
 #[test]
 fn evaluation_timeout_counts_as_unavailable() {
-    let dir = project_with(
-        serde_json::json!({"evaluate": "sleep 30", "evaluate_timeout_seconds": 1}),
-    );
+    let dir =
+        project_with(serde_json::json!({"evaluate": "sleep 30", "evaluate_timeout_seconds": 1}));
     let started = Instant::now();
     let outcome = evaluate(dir.path(), "s1");
-    assert!(matches!(outcome, GateOutcome::Stalled { .. }), "{outcome:?}");
+    assert!(
+        matches!(outcome, GateOutcome::Stalled { .. }),
+        "{outcome:?}"
+    );
     assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(goal_status(dir.path()), "active");
 }
@@ -545,7 +549,11 @@ fn commands_run_as_the_harness_not_as_an_agent_session() {
 fn search_path_includes_the_users_local_bin() {
     let path = search_path(Some("/home/me".into()), Some("/usr/bin:/bin".into())).unwrap();
     assert_eq!(path.to_str().unwrap(), "/usr/bin:/bin:/home/me/.local/bin");
-    let same = search_path(Some("/home/me".into()), Some("/home/me/.local/bin:/bin".into())).unwrap();
+    let same = search_path(
+        Some("/home/me".into()),
+        Some("/home/me/.local/bin:/bin".into()),
+    )
+    .unwrap();
     assert_eq!(same.to_str().unwrap(), "/home/me/.local/bin:/bin");
 }
 
@@ -649,7 +657,11 @@ fn evaluator_rejections_and_outages_are_shown() {
     evaluate(dir.path(), "s1");
     let shown = goal_display(dir.path()).unwrap();
     assert_eq!(shown.state, GoalState::Active);
-    assert!(shown.text.contains("evaluator rejected ×1"), "{}", shown.text);
+    assert!(
+        shown.text.contains("evaluator rejected ×1"),
+        "{}",
+        shown.text
+    );
 
     let dir = project_with(serde_json::json!({"evaluate": "exit 2"}));
     evaluate(dir.path(), "s1");
@@ -678,4 +690,68 @@ fn long_goal_text_is_cut_for_the_screen() {
     let dir = project_with(serde_json::json!({"goal": "word ".repeat(60)}));
     let shown = goal_display(dir.path()).unwrap();
     assert!(shown.text.chars().count() < 90, "{}", shown.text);
+}
+
+fn waiting_record(dir: &Path) -> Option<serde_json::Value> {
+    let text = fs::read_to_string(dir.join(".harness/gate-waiting.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+#[test]
+fn a_postponed_check_is_recorded_and_shown_until_the_check_runs() {
+    let dir = project("test -f fixed.txt", "active");
+    assert!(waiting_record(dir.path()).is_none());
+
+    note_waiting(dir.path(), "s1", &["task-1".to_string()]);
+
+    let record = waiting_record(dir.path()).expect("the wait is on disk");
+    assert_eq!(record["waiting_on"], serde_json::json!(["task-1"]));
+    assert_eq!(record["session"], "s1");
+    let since = record["since"].as_str().unwrap().to_string();
+    assert!(since.ends_with('Z'), "{since}");
+    let shown = goal_display(dir.path()).unwrap();
+    assert_eq!(shown.state, GoalState::Active);
+    assert!(
+        shown.text.contains("waiting for background work"),
+        "{}",
+        shown.text
+    );
+
+    // Noting the same wait again keeps the time it began.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    note_waiting(dir.path(), "s1", &["task-1".to_string()]);
+    assert_eq!(waiting_record(dir.path()).unwrap()["since"], since.as_str());
+
+    // The next real check ends the wait, whatever its result.
+    evaluate(dir.path(), "s1");
+    assert!(waiting_record(dir.path()).is_none());
+    assert!(
+        !goal_display(dir.path())
+            .unwrap()
+            .text
+            .contains("waiting for background work")
+    );
+}
+
+#[test]
+fn a_wait_is_not_recorded_without_an_active_goal() {
+    let dir = project("true", "paused");
+    note_waiting(dir.path(), "s1", &["task-1".to_string()]);
+    assert!(waiting_record(dir.path()).is_none());
+}
+
+#[test]
+fn a_goal_that_is_one_step_of_a_plan_shows_which_step() {
+    let dir = project_with(serde_json::json!({"label": "T2 2/5", "evaluate": null}));
+    let shown = goal_display(dir.path()).unwrap();
+    assert!(shown.text.starts_with("goal [T2 2/5]: "), "{}", shown.text);
+
+    evaluate(dir.path(), "s1");
+    let shown = goal_display(dir.path()).unwrap();
+    assert_eq!(shown.state, GoalState::Done);
+    assert!(
+        shown.text.starts_with("goal done [T2 2/5]: "),
+        "{}",
+        shown.text
+    );
 }
