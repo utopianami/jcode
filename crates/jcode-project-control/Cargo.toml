@@ -1,0 +1,15 @@
+[package]
+name = "jcode-project-control"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Project-level completion gate: a turn only ends for good once the project's verify command passes"
+
+[dependencies]
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

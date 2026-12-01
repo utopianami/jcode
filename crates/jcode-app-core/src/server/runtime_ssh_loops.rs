@@ -538,6 +538,9 @@ pub(super) async fn run_reserved_followups(
         })?;
         apply_effects(&session_id, &decision.effects)?;
         let Some(followup) = decision.follow_up else {
+            if super::project_gate::push_if_unverified(agent, lease, &event_tx).await? {
+                continue;
+            }
             if let Some(notice) = decision.notice {
                 crate::logging::info(&format!(
                     "Remote continuation paused for session {session_id}: {notice}"
@@ -609,6 +612,18 @@ pub(super) async fn run_reserved_followups(
         }
         result?;
     }
+}
+
+/// Whether the daemon may keep this session going on its own: auto-poke is on,
+/// or an Escape pause has since been followed by a new user message. An
+/// explicit `/poke off` keeps the project completion gate quiet too.
+pub(super) fn continuation_allowed(session_id: &str) -> bool {
+    let _lock = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+    state_path(session_id)
+        .and_then(|path| read_state(&path))
+        .is_ok_and(|state| {
+            state.poke_enabled || (state.rearm_on_user_turn && state.user_prompt_since_pause)
+        })
 }
 
 #[cfg(test)]

@@ -542,6 +542,11 @@ impl Agent {
         self.session.working_dir.as_deref()
     }
 
+    /// The session this one was created from (review, fork or child agent), if any.
+    pub fn parent_session_id(&self) -> Option<&str> {
+        self.session.parent_id.as_deref()
+    }
+
     /// Get the stored messages (for transcript export)
     pub fn messages(&self) -> &[StoredMessage] {
         &self.session.messages

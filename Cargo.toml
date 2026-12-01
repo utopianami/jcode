@@ -37,6 +37,7 @@ members = [
     "crates/jcode-overnight-core",
     "crates/jcode-plan",
     "crates/jcode-productivity-core",
+    "crates/jcode-project-control",
     "crates/jcode-swarm-core",
     "crates/jcode-protocol",
     "crates/jcode-selfdev-types",

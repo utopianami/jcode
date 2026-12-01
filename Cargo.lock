@@ -3732,6 +3732,7 @@ dependencies = [
  "jcode-pdf",
  "jcode-plan",
  "jcode-productivity-core",
+ "jcode-project-control",
  "jcode-provider-core",
  "jcode-schema-dialect",
  "jcode-selfdev-types",
@@ -4128,6 +4129,15 @@ dependencies = [
  "serde_json",
  "tempfile",
  "usvg 0.46.0",
+]
+
+[[package]]
+name = "jcode-project-control"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

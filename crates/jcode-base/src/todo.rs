@@ -465,6 +465,13 @@ fn load_lane_links(session_id: &str) -> Vec<stages::LaneLink> {
     }
 }
 
+/// Whether this session owns a swarm lane handed to it by a coordinator.
+pub fn is_lane_worker(session_id: &str) -> bool {
+    load_lane_links(session_id)
+        .iter()
+        .any(|link| link.worker == session_id)
+}
+
 fn save_lane_links(session_id: &str, links: &[stages::LaneLink]) -> Result<()> {
     storage::write_json_fast(&todo_state_path(session_id, TodoFile::LaneLinks)?, links)
 }

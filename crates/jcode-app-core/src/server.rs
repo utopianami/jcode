@@ -57,6 +57,7 @@ mod provider_control;
 mod reload;
 mod reload_recovery;
 mod reload_state;
+mod project_gate;
 mod reload_trace;
 mod runtime;
 mod runtime_commands;

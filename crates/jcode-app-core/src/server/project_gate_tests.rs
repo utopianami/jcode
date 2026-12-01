@@ -1,0 +1,365 @@
+#![allow(clippy::await_holding_lock)]
+use super::super::runtime_ssh_loops::{control, rearm_on_user_turn, run_followups};
+use crate::agent::Agent;
+use crate::message::{ContentBlock, Message, Role, StreamEvent, ToolDefinition};
+use crate::protocol::ServerEvent;
+use crate::provider::{EventStream, Provider};
+use anyhow::Result;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+
+/// A model that always claims it is finished. From the `fix_on_call`-th request
+/// on it has also really done the work (the file the check looks for exists).
+#[derive(Clone, Default)]
+struct ClaimsDoneProvider {
+    prompts: Arc<Mutex<Vec<String>>>,
+    fix: Option<(usize, PathBuf)>,
+}
+
+#[async_trait::async_trait]
+impl Provider for ClaimsDoneProvider {
+    async fn complete(
+        &self,
+        messages: &[Message],
+        _: &[ToolDefinition],
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<EventStream> {
+        let last_user_text = messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .map(|message| {
+                message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        let call = {
+            let mut prompts = self.prompts.lock().unwrap();
+            prompts.push(last_user_text);
+            prompts.len()
+        };
+        if let Some((fix_on_call, file)) = &self.fix
+            && call >= *fix_on_call
+        {
+            std::fs::write(file, "fixed")?;
+        }
+        Ok(Box::pin(futures::stream::iter([
+            Ok(StreamEvent::TextDelta("All done, everything works.".into())),
+            Ok(StreamEvent::MessageEnd {
+                stop_reason: Some("end_turn".into()),
+            }),
+        ])))
+    }
+    fn name(&self) -> &str {
+        "claims-done-test"
+    }
+    fn supports_compaction(&self) -> bool {
+        false
+    }
+    fn fork(&self) -> Arc<dyn Provider> {
+        Arc::new(self.clone())
+    }
+}
+
+struct TestHome {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    home: tempfile::TempDir,
+}
+
+impl TestHome {
+    fn new() -> Self {
+        let lock = crate::storage::lock_test_env();
+        let home = tempfile::tempdir().unwrap();
+        let mut previous = Vec::new();
+        for (key, value) in [
+            ("JCODE_HOME", home.path().join("jcode")),
+            ("JCODE_HARNESS_STATE_DIR", home.path().join("harness-state")),
+        ] {
+            previous.push((key, std::env::var_os(key)));
+            crate::env::set_var(key, value);
+        }
+        crate::config::Config::invalidate_cache();
+        Self {
+            _lock: lock,
+            previous,
+            home,
+        }
+    }
+
+    /// A project folder with an active goal whose check is "fixed.txt exists".
+    fn project(&self) -> PathBuf {
+        let project = self.home.path().join("project");
+        std::fs::create_dir_all(project.join(".harness")).unwrap();
+        std::fs::write(
+            project.join(".harness/goal.json"),
+            serde_json::json!({
+                "goal": "fixed.txt must exist",
+                "verify": "test -f fixed.txt || { echo 'fixed.txt is missing'; exit 1; }",
+                "verify_timeout_seconds": 30,
+                "status": "active",
+                "set_by": "user",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        project
+    }
+}
+
+impl Drop for TestHome {
+    fn drop(&mut self) {
+        for (key, value) in self.previous.drain(..) {
+            match value {
+                Some(value) => crate::env::set_var(key, value),
+                None => crate::env::remove_var(key),
+            }
+        }
+        crate::config::Config::invalidate_cache();
+    }
+}
+
+fn agent_in(dir: &Path, provider: &ClaimsDoneProvider) -> Agent {
+    Agent::new_with_initial_working_dir(
+        Arc::new(provider.clone()),
+        crate::tool::Registry::empty(),
+        dir.to_str(),
+    )
+}
+
+fn goal_status(project: &Path) -> String {
+    let text = std::fs::read_to_string(project.join(".harness/goal.json")).unwrap();
+    serde_json::from_str::<serde_json::Value>(&text).unwrap()["status"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn verify_runs(project: &Path) -> usize {
+    std::fs::read_to_string(project.join(".harness/verify-log.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+fn notices(rx: &mut mpsc::UnboundedReceiver<ServerEvent>) -> Vec<String> {
+    let mut found = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let ServerEvent::Notification { message, .. } = event {
+            found.push(message);
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn false_done_comes_back_as_verify_failed_until_the_check_really_passes() {
+    let home = TestHome::new();
+    let project = home.project();
+    // The model says "done" straight away, and only does the work when pushed twice.
+    let provider = ClaimsDoneProvider {
+        fix: Some((2, project.join("fixed.txt"))),
+        ..Default::default()
+    };
+    let mut agent = agent_in(&project, &provider);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    run_followups(&mut agent, tx).await.unwrap();
+
+    let prompts = provider.prompts.lock().unwrap().clone();
+    assert_eq!(
+        prompts.len(),
+        2,
+        "pushed until the check passed, then stopped"
+    );
+    for prompt in &prompts {
+        // The agent stamps the time in front of every incoming message.
+        assert!(
+            prompt.contains(jcode_project_control::VERIFY_FAILED_PREFIX),
+            "{prompt}"
+        );
+        assert!(prompt.contains("fixed.txt must exist"));
+        assert!(prompt.contains("fixed.txt is missing"));
+    }
+    assert_eq!(goal_status(&project), "done");
+    assert_eq!(verify_runs(&project), 3, "two failures, then the pass");
+    let notices = notices(&mut rx);
+    assert!(notices.iter().any(|n| n.contains("Goal check failed")));
+    assert!(notices.iter().any(|n| n.contains("Goal check passed")));
+    // The push is stored as a system entry, never as something the user typed.
+    let pushed: Vec<_> = agent
+        .messages()
+        .iter()
+        .filter(|message| {
+            message.content.iter().any(|block| {
+                matches!(block, ContentBlock::Text { text, .. }
+                    if text.contains(jcode_project_control::VERIFY_FAILED_PREFIX))
+            })
+        })
+        .collect();
+    assert_eq!(pushed.len(), 2);
+    assert!(
+        pushed
+            .iter()
+            .all(|message| message.display_role == Some(crate::session::StoredDisplayRole::System))
+    );
+}
+
+#[tokio::test]
+async fn sessions_without_an_active_goal_are_left_alone() {
+    let home = TestHome::new();
+    let project = home.project();
+    let provider = ClaimsDoneProvider::default();
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    // A folder with no goal at all.
+    let elsewhere = home.home.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    run_followups(&mut agent_in(&elsewhere, &provider), tx.clone())
+        .await
+        .unwrap();
+
+    // A paused goal.
+    let goal_file = project.join(".harness/goal.json");
+    let paused = std::fs::read_to_string(&goal_file)
+        .unwrap()
+        .replace("\"active\"", "\"paused\"");
+    std::fs::write(&goal_file, paused).unwrap();
+    run_followups(&mut agent_in(&project, &provider), tx)
+        .await
+        .unwrap();
+
+    assert!(provider.prompts.lock().unwrap().is_empty());
+    assert_eq!(verify_runs(&project), 0);
+}
+
+#[tokio::test]
+async fn a_stuck_session_stops_and_tells_the_user_then_resumes_after_their_message() {
+    let home = TestHome::new();
+    let project = home.project();
+    let provider = ClaimsDoneProvider::default(); // never does the work
+    let mut agent = agent_in(&project, &provider);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    run_followups(&mut agent, tx.clone()).await.unwrap();
+
+    let pushes = (jcode_project_control::MAX_SAME_FAILURES - 1) as usize;
+    assert_eq!(provider.prompts.lock().unwrap().len(), pushes);
+    assert_eq!(goal_status(&project), "active");
+    let seen = notices(&mut rx);
+    assert!(
+        seen.iter()
+            .any(|n| n.contains("Not pushing the model any further")),
+        "{seen:?}"
+    );
+
+    // Still stuck: another turn end must not start pushing again.
+    run_followups(&mut agent, tx.clone()).await.unwrap();
+    assert_eq!(provider.prompts.lock().unwrap().len(), pushes);
+
+    // The user replies: the gate is willing to push again.
+    super::note_user_turn(&agent);
+    run_followups(&mut agent, tx).await.unwrap();
+    assert_eq!(provider.prompts.lock().unwrap().len(), pushes * 2);
+}
+
+#[tokio::test]
+async fn poke_off_and_escape_pause_keep_the_gate_quiet() {
+    let home = TestHome::new();
+    let project = home.project();
+    let provider = ClaimsDoneProvider {
+        fix: Some((1, project.join("fixed.txt"))),
+        ..Default::default()
+    };
+    let mut agent = agent_in(&project, &provider);
+    let session_id = agent.session_id().to_string();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    crate::server::runtime_ssh_loops::initialize_remote_session(&session_id, true).unwrap();
+
+    // Explicit /poke off: the user took over. No check, no push.
+    control(&session_id, "poke", &["off".into()])
+        .unwrap()
+        .unwrap();
+    run_followups(&mut agent, tx.clone()).await.unwrap();
+    assert_eq!(verify_runs(&project), 0);
+
+    // Escape pauses until the user's next message.
+    control(&session_id, "poke", &["on".into()])
+        .unwrap()
+        .unwrap();
+    control(&session_id, "poke", &["pause".into()])
+        .unwrap()
+        .unwrap();
+    run_followups(&mut agent, tx.clone()).await.unwrap();
+    assert_eq!(verify_runs(&project), 0);
+    assert!(provider.prompts.lock().unwrap().is_empty());
+
+    // The user sends a message; when that turn ends the gate checks again.
+    let _ = rearm_on_user_turn(&session_id);
+    run_followups(&mut agent, tx).await.unwrap();
+    assert_eq!(provider.prompts.lock().unwrap().len(), 1);
+    assert_eq!(goal_status(&project), "done");
+}
+
+#[tokio::test]
+async fn a_stop_request_skips_the_check() {
+    let home = TestHome::new();
+    let project = home.project();
+    let provider = ClaimsDoneProvider::default();
+    let mut agent = agent_in(&project, &provider);
+    agent.request_graceful_shutdown();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    run_followups(&mut agent, tx).await.unwrap();
+    assert_eq!(verify_runs(&project), 0);
+    assert!(provider.prompts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn swarm_lane_workers_are_not_held_to_the_project_goal() {
+    let home = TestHome::new();
+    let project = home.project();
+    let provider = ClaimsDoneProvider::default();
+    let coordinator = agent_in(&project, &provider);
+    let mut worker = agent_in(&project, &provider);
+    let lane_todo = crate::todo::TodoItem {
+        id: "lane-task".into(),
+        content: "one narrow part of the work".into(),
+        status: "completed".into(),
+        priority: "high".into(),
+        ..Default::default()
+    };
+    let lane = crate::todo::stages::lane_id(&lane_todo);
+    crate::todo::save_todos(coordinator.session_id(), &[lane_todo]).unwrap();
+    let seeded =
+        crate::todo::link_worker_lane(coordinator.session_id(), worker.session_id(), &lane)
+            .unwrap();
+    assert!(!seeded.is_empty());
+    assert!(crate::todo::is_lane_worker(worker.session_id()));
+    assert!(!crate::todo::is_lane_worker(coordinator.session_id()));
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    run_followups(&mut worker, tx).await.unwrap();
+
+    assert_eq!(
+        verify_runs(&project),
+        0,
+        "the worker's turn end runs no project check"
+    );
+    assert!(
+        provider
+            .prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|prompt| !prompt.contains(jcode_project_control::VERIFY_FAILED_PREFIX))
+    );
+}

@@ -1,0 +1,380 @@
+use super::*;
+use std::fs;
+
+fn project(verify: &str, status: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join(".harness")).unwrap();
+    let goal = serde_json::json!({
+        "goal": "answer must be 42",
+        "verify": verify,
+        "verify_timeout_seconds": 20,
+        "status": status,
+        "set_by": "user",
+    });
+    fs::write(dir.path().join(".harness/goal.json"), goal.to_string()).unwrap();
+    dir
+}
+
+fn goal_status(dir: &Path) -> String {
+    let text = fs::read_to_string(dir.join(".harness/goal.json")).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    value["status"].as_str().unwrap().to_string()
+}
+
+fn log_lines(dir: &Path) -> Vec<serde_json::Value> {
+    fs::read_to_string(dir.join(".harness/verify-log.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn no_goal_file_is_not_applicable() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(evaluate(dir.path(), "s1"), GateOutcome::NotApplicable);
+}
+
+#[test]
+fn paused_and_done_goals_are_not_applicable() {
+    for status in ["paused", "done"] {
+        // The verify command would fail if it ran; it must not run at all.
+        let dir = project("exit 1", status);
+        assert_eq!(evaluate(dir.path(), "s1"), GateOutcome::NotApplicable);
+        assert!(log_lines(dir.path()).is_empty());
+    }
+}
+
+#[test]
+fn unreadable_goal_file_is_not_applicable() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join(".harness")).unwrap();
+    fs::write(dir.path().join(".harness/goal.json"), "not json").unwrap();
+    assert_eq!(evaluate(dir.path(), "s1"), GateOutcome::NotApplicable);
+}
+
+#[test]
+fn goal_is_found_from_a_subdirectory() {
+    let dir = project("exit 1", "active");
+    let nested = dir.path().join("src/deep");
+    fs::create_dir_all(&nested).unwrap();
+    assert!(matches!(
+        evaluate(&nested, "s1"),
+        GateOutcome::Failed { .. }
+    ));
+}
+
+#[test]
+fn passing_verify_marks_the_goal_done_and_logs() {
+    let dir = project("echo all good", "active");
+    let outcome = evaluate(dir.path(), "s1");
+    assert!(matches!(outcome, GateOutcome::Passed { .. }), "{outcome:?}");
+    assert_eq!(goal_status(dir.path()), "done");
+    let log = log_lines(dir.path());
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0]["exit_code"], 0);
+    assert_eq!(log[0]["session"], "s1");
+    assert!(log[0]["tail"].as_str().unwrap().contains("all good"));
+    // Once done, the gate stays out of the way.
+    assert_eq!(evaluate(dir.path(), "s1"), GateOutcome::NotApplicable);
+}
+
+#[test]
+fn passing_verify_keeps_other_goal_fields() {
+    let dir = project("true", "active");
+    evaluate(dir.path(), "s1");
+    let text = fs::read_to_string(dir.path().join(".harness/goal.json")).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["goal"], "answer must be 42");
+    assert_eq!(value["set_by"], "user");
+    assert_eq!(value["verify"], "true");
+}
+
+#[test]
+fn failing_verify_returns_the_output_to_the_model() {
+    let dir = project(
+        "echo 'expected 42, got 41'; echo oops >&2; exit 3",
+        "active",
+    );
+    let GateOutcome::Failed { message, notice } = evaluate(dir.path(), "s1") else {
+        panic!("expected Failed");
+    };
+    assert!(message.starts_with(VERIFY_FAILED_PREFIX));
+    assert!(message.contains("answer must be 42"));
+    assert!(message.contains("expected 42, got 41"));
+    assert!(message.contains("oops"), "stderr is included");
+    assert!(message.contains("exit code 3"));
+    assert!(!notice.is_empty());
+    assert_eq!(goal_status(dir.path()), "active");
+    assert_eq!(log_lines(dir.path())[0]["exit_code"], 3);
+}
+
+#[test]
+fn verify_runs_in_the_project_root() {
+    let dir = project("test -f marker.txt", "active");
+    fs::write(dir.path().join("marker.txt"), "x").unwrap();
+    let nested = dir.path().join("sub");
+    fs::create_dir_all(&nested).unwrap();
+    assert!(matches!(
+        evaluate(&nested, "s1"),
+        GateOutcome::Passed { .. }
+    ));
+}
+
+#[test]
+fn same_failure_repeated_stalls_instead_of_looping_forever() {
+    let dir = project("echo same failure; exit 1", "active");
+    for attempt in 1..MAX_SAME_FAILURES {
+        assert!(
+            matches!(evaluate(dir.path(), "s1"), GateOutcome::Failed { .. }),
+            "attempt {attempt} should still push the model"
+        );
+    }
+    let outcome = evaluate(dir.path(), "s1");
+    assert!(
+        matches!(outcome, GateOutcome::Stalled { .. }),
+        "{outcome:?}"
+    );
+    // Still stalled while nothing changes: no more pushing.
+    assert!(matches!(
+        evaluate(dir.path(), "s1"),
+        GateOutcome::Stalled { .. }
+    ));
+    assert_eq!(goal_status(dir.path()), "active");
+}
+
+#[test]
+fn a_different_failure_counts_as_progress_and_resets_the_stall() {
+    let dir = project("cat state.txt; exit 1", "active");
+    fs::write(dir.path().join("state.txt"), "3 failed\n").unwrap();
+    for _ in 0..MAX_SAME_FAILURES {
+        evaluate(dir.path(), "s1");
+    }
+    assert!(matches!(
+        evaluate(dir.path(), "s1"),
+        GateOutcome::Stalled { .. }
+    ));
+    fs::write(dir.path().join("state.txt"), "2 failed\n").unwrap();
+    assert!(matches!(
+        evaluate(dir.path(), "s1"),
+        GateOutcome::Failed { .. }
+    ));
+}
+
+#[test]
+fn timing_noise_does_not_hide_a_repeated_failure() {
+    // Test runners print a different duration every run.
+    let dir = project(
+        "echo \"1 failed, 4 passed in 0.$(date +%N | cut -c1-3)s\"; exit 1",
+        "active",
+    );
+    for _ in 1..MAX_SAME_FAILURES {
+        assert!(matches!(
+            evaluate(dir.path(), "s1"),
+            GateOutcome::Failed { .. }
+        ));
+    }
+    assert!(matches!(
+        evaluate(dir.path(), "s1"),
+        GateOutcome::Stalled { .. }
+    ));
+}
+
+#[test]
+fn total_failures_are_capped_even_when_output_keeps_changing() {
+    let dir = project("date +%N; exit 1", "active");
+    let mut stalled_at = None;
+    for attempt in 1..=MAX_TOTAL_FAILURES + 1 {
+        if matches!(evaluate(dir.path(), "s1"), GateOutcome::Stalled { .. }) {
+            stalled_at = Some(attempt);
+            break;
+        }
+    }
+    assert_eq!(stalled_at, Some(MAX_TOTAL_FAILURES));
+}
+
+#[test]
+fn passing_after_failures_clears_the_failure_state() {
+    let dir = project("test -f fixed.txt", "active");
+    assert!(matches!(
+        evaluate(dir.path(), "s1"),
+        GateOutcome::Failed { .. }
+    ));
+    fs::write(dir.path().join("fixed.txt"), "x").unwrap();
+    assert!(matches!(
+        evaluate(dir.path(), "s1"),
+        GateOutcome::Passed { .. }
+    ));
+    assert!(!dir.path().join(".harness/gate-state.json").exists());
+}
+
+#[test]
+fn timeout_is_a_failure_and_kills_the_command() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join(".harness")).unwrap();
+    let goal = serde_json::json!({
+        "goal": "g", "verify": "sleep 30; touch finished.txt", "verify_timeout_seconds": 1, "status": "active",
+    });
+    fs::write(dir.path().join(".harness/goal.json"), goal.to_string()).unwrap();
+    let started = std::time::Instant::now();
+    let GateOutcome::Failed { message, .. } = evaluate(dir.path(), "s1") else {
+        panic!("expected Failed");
+    };
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(message.contains("timed out"));
+    assert_eq!(log_lines(dir.path())[0]["timed_out"], true);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!dir.path().join("finished.txt").exists());
+}
+
+#[test]
+fn long_output_is_cut_to_the_end() {
+    let dir = project("seq 1 5000; echo THE-END; exit 1", "active");
+    let GateOutcome::Failed { message, .. } = evaluate(dir.path(), "s1") else {
+        panic!("expected Failed");
+    };
+    assert!(message.contains("THE-END"));
+    assert!(!message.contains("\n100\n"), "early lines are dropped");
+    assert!(message.len() < 8000);
+}
+
+#[test]
+fn missing_verify_command_is_not_applicable() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join(".harness")).unwrap();
+    fs::write(
+        dir.path().join(".harness/goal.json"),
+        r#"{"goal": "g", "status": "active"}"#,
+    )
+    .unwrap();
+    assert_eq!(evaluate(dir.path(), "s1"), GateOutcome::NotApplicable);
+}
+
+#[test]
+fn fingerprint_ignores_durations_but_not_counts() {
+    assert_eq!(
+        fingerprint(Some(1), "2 failed in 0.12s"),
+        fingerprint(Some(1), "2 failed in 3.40s")
+    );
+    assert_eq!(
+        fingerprint(Some(1), "ran 5 tests in 1.5 seconds"),
+        fingerprint(Some(1), "ran 5 tests in 0.2 seconds")
+    );
+    assert_ne!(
+        fingerprint(Some(1), "2 failed in 0.12s"),
+        fingerprint(Some(1), "1 failed in 0.12s")
+    );
+    assert_ne!(fingerprint(Some(1), "x"), fingerprint(Some(2), "x"));
+}
+
+#[test]
+fn utc_timestamp_format() {
+    assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
+    assert_eq!(format_utc(1_796_136_053), "2026-12-01T14:40:53Z");
+}
+
+#[test]
+fn goal_this_session_set_in_another_project_is_found_through_the_registry() {
+    // The session lives in one folder, but its agent ran `goal set` in another.
+    let session_dir = tempfile::tempdir().unwrap();
+    let dir = project("exit 1", "active");
+    let goal_file = dir.path().join(".harness/goal.json");
+    let mut goal: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&goal_file).unwrap()).unwrap();
+    goal["set_by"] = serde_json::json!("agent session=s1");
+    fs::write(&goal_file, goal.to_string()).unwrap();
+    let registry = session_dir.path().join("roots");
+    fs::write(
+        &registry,
+        format!("/nonexistent\n{}\n", dir.path().display()),
+    )
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+
+    let mine = evaluate_in(session_dir.path(), "s1", &cancel, Some(&registry));
+    assert!(matches!(mine, GateOutcome::Failed { .. }), "{mine:?}");
+    // Another session in that same folder is not bound by it.
+    let other = evaluate_in(session_dir.path(), "s2", &cancel, Some(&registry));
+    assert_eq!(other, GateOutcome::NotApplicable);
+}
+
+#[test]
+fn a_user_set_goal_elsewhere_does_not_bind_unrelated_sessions() {
+    let session_dir = tempfile::tempdir().unwrap();
+    let dir = project("exit 1", "active"); // set_by = user
+    let registry = session_dir.path().join("roots");
+    fs::write(&registry, format!("{}\n", dir.path().display())).unwrap();
+    let outcome = evaluate_in(
+        session_dir.path(),
+        "s1",
+        &AtomicBool::new(false),
+        Some(&registry),
+    );
+    assert_eq!(outcome, GateOutcome::NotApplicable);
+}
+
+#[test]
+fn nearest_goal_file_decides_even_when_paused() {
+    // A paused goal in the session's own project must not fall through to
+    // some other project's goal.
+    let outer = project("exit 1", "active");
+    let inner = outer.path().join("inner");
+    fs::create_dir_all(inner.join(".harness")).unwrap();
+    fs::write(
+        inner.join(".harness/goal.json"),
+        r#"{"goal": "g", "verify": "exit 1", "status": "paused"}"#,
+    )
+    .unwrap();
+    assert_eq!(evaluate(&inner, "s1"), GateOutcome::NotApplicable);
+}
+
+#[test]
+fn user_turn_resets_failure_counts() {
+    let dir = project("echo same failure; exit 1", "active");
+    for _ in 0..MAX_SAME_FAILURES {
+        evaluate(dir.path(), "s1");
+    }
+    assert!(matches!(
+        evaluate(dir.path(), "s1"),
+        GateOutcome::Stalled { .. }
+    ));
+    note_user_turn(dir.path(), "s1");
+    assert!(matches!(
+        evaluate(dir.path(), "s1"),
+        GateOutcome::Failed { .. }
+    ));
+}
+
+#[test]
+fn cancel_stops_the_command_and_changes_nothing() {
+    let dir = project("sleep 30; touch finished.txt", "active");
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        flag.store(true, Ordering::Relaxed);
+    });
+    let started = std::time::Instant::now();
+    let outcome = evaluate_with_cancel(dir.path(), "s1", &cancel);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(outcome, GateOutcome::NotApplicable);
+    assert!(log_lines(dir.path()).is_empty());
+    assert!(!dir.path().join(".harness/gate-state.json").exists());
+    assert_eq!(goal_status(dir.path()), "active");
+}
+
+#[test]
+fn stalled_notice_tells_the_user_what_to_do() {
+    let dir = project("echo same failure; exit 1", "active");
+    let mut last = GateOutcome::NotApplicable;
+    for _ in 0..MAX_SAME_FAILURES {
+        last = evaluate(dir.path(), "s1");
+    }
+    let GateOutcome::Stalled { notice } = last else {
+        panic!("expected Stalled");
+    };
+    assert!(notice.contains("same failure"));
+    assert!(notice.contains("answer must be 42"));
+    assert!(notice.contains("goal pause"));
+    assert_eq!(log_lines(dir.path()).last().unwrap()["outcome"], "stalled");
+}
