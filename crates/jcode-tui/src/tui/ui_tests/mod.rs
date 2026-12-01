@@ -4,6 +4,7 @@ mod cloud_directories;
 mod codemode_preview;
 mod compact_agent_dms;
 mod preview_redraw_schedule;
+mod project_goal;
 mod queued_reminders;
 mod resume_parity;
 use crate::tui::session_picker;

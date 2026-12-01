@@ -1311,6 +1311,9 @@ pub trait TuiState {
         if self.status_notice().is_some() {
             return true;
         }
+        if project_goal::goal_span(self.working_dir().as_deref()).is_some() {
+            return true;
+        }
         if self.learn_hint().is_some() {
             return true;
         }
