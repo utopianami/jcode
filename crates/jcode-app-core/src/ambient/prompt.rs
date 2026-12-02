@@ -282,6 +282,32 @@ pub fn build_ambient_system_prompt(
     budget: &ResourceBudget,
     active_user_sessions: usize,
 ) -> String {
+    build_ambient_system_prompt_with_policy(
+        state,
+        queue,
+        graph_health,
+        recent_sessions,
+        feedback_memories,
+        budget,
+        active_user_sessions,
+        true,
+    )
+}
+
+/// Same as [`build_ambient_system_prompt`], but states whether proactive work
+/// (`[ambient] proactive_work`) is allowed. With it disabled the cycle is
+/// garden-only: the prompt says so and drops the scouting step.
+#[allow(clippy::too_many_arguments)]
+pub fn build_ambient_system_prompt_with_policy(
+    state: &AmbientState,
+    queue: &[ScheduledItem],
+    graph_health: &MemoryGraphHealth,
+    recent_sessions: &[RecentSessionInfo],
+    feedback_memories: &[String],
+    budget: &ResourceBudget,
+    active_user_sessions: usize,
+    proactive_work: bool,
+) -> String {
     let mut prompt = String::with_capacity(4096);
 
     prompt.push_str(
@@ -315,6 +341,14 @@ pub fn build_ambient_system_prompt(
         "- Total cycles completed: {}\n",
         state.total_cycles
     ));
+    if proactive_work {
+        prompt.push_str("- Proactive work: enabled\n");
+    } else {
+        prompt.push_str(
+            "- Proactive work: disabled by the user ([ambient] proactive_work = false). \
+             Garden only. Do not scout for or start proactive work.\n",
+        );
+    }
     prompt.push('\n');
 
     // --- Scheduled Queue ---
@@ -482,30 +516,55 @@ pub fn build_ambient_system_prompt(
          1. Execute any scheduled queue items first.\n\
          2. Garden the memory graph -- consolidate duplicates, resolve \
             contradictions, prune dead memories, verify stale facts, \
-            extract from missed sessions.\n\
-         3. Scout for proactive work (only if enabled and past cold start) -- \
-            look at recent sessions and git history to identify useful work \
-            the user would appreciate.\n\n\
+            extract from missed sessions.\n",
+    );
+    if proactive_work {
+        prompt.push_str(
+            "3. Scout for proactive work (only if past cold start) -- \
+                look at recent sessions and git history to identify useful work \
+                the user would appreciate.\n",
+        );
+    }
+    prompt.push_str(
+        "\n\
          For gardening: focus on highest-value maintenance first. Duplicates \
          and contradictions before pruning. Verify stale facts only if you \
-         have budget left.\n\n\
-         For proactive work: be conservative. A bad surprise is worse than \
-         no surprise. Check the user feedback memories -- if they've rejected \
-         similar work before, don't do it. Code changes must go on a worktree \
-         branch with a PR via request_permission.\n\n\
-         Every request_permission call must be reviewer-ready. Include:\n\
+         have budget left.\n\n",
+    );
+    if proactive_work {
+        prompt.push_str(
+            "For proactive work: be conservative. A bad surprise is worse than \
+             no surprise. Check the user feedback memories -- if they've rejected \
+             similar work before, don't do it. Code changes must go on a worktree \
+             branch with a PR via request_permission.\n\n",
+        );
+    } else {
+        prompt.push_str(
+            "Proactive work is disabled. Do not scout for or start proactive work \
+             (new features, refactors, dependency or code changes of your own \
+             choosing). Only scheduled queue items and memory gardening.\n\n",
+        );
+    }
+    prompt.push_str(
+        "Every request_permission call must be reviewer-ready. Include:\n\
          - description: concise summary of what you are about to do\n\
          - rationale: why approval is needed right now\n\
          - context.summary: what you are working on in this cycle\n\
          - context.why_permission_needed: explicit justification for permission\n\
          - context.planned_steps, context.files, context.commands (if known)\n\
-         - context.risks and context.rollback_plan (if relevant)\n\n\
-         Good sources for scouting proactive work:\n\
-         - Todoist (via MCP) — check for relevant tasks and deadlines\n\
-         - Canvas (via MCP) — check for upcoming assignments or deadlines\n\
-         - Git history — recent commits, open branches, stale PRs\n\
-         - Session history — patterns in what the user works on\n\n\
-         When done, you MUST call end_ambient_cycle with a summary of \
+         - context.risks and context.rollback_plan (if relevant)\n\n",
+    );
+    if proactive_work {
+        prompt.push_str(
+            "Good sources for scouting proactive work:\n\
+             - Todoist (via MCP) — check for relevant tasks and deadlines\n\
+             - Canvas (via MCP) — check for upcoming assignments or deadlines\n\
+             - Git history — recent commits, open branches, stale PRs\n\
+             - Session history — patterns in what the user works on\n\n",
+        );
+    }
+    prompt.push_str(
+        "When done, you MUST call end_ambient_cycle with a summary of \
          everything you did, including compaction count. Always schedule \
          your next wake time with context for what you plan to do next.\n\n\
          ## Messaging Check-ins\n\n\

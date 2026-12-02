@@ -455,3 +455,48 @@ fn test_scheduled_queue_items_accessor() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].id, "s1");
 }
+
+fn minimal_budget() -> ResourceBudget {
+    ResourceBudget {
+        provider: "anthropic-oauth".into(),
+        tokens_remaining_desc: "unknown".into(),
+        window_resets_desc: "unknown".into(),
+        user_usage_rate_desc: "0 tokens/min".into(),
+        cycle_budget_desc: "stay under 50k tokens".into(),
+    }
+}
+
+#[test]
+fn ambient_prompt_tells_the_agent_when_proactive_work_is_disabled() {
+    let prompt = build_ambient_system_prompt_with_policy(
+        &AmbientState::default(),
+        &[],
+        &MemoryGraphHealth::default(),
+        &[],
+        &[],
+        &minimal_budget(),
+        0,
+        false,
+    );
+
+    assert!(prompt.contains("Proactive work: disabled"));
+    assert!(!prompt.contains("Scout for proactive work"));
+    assert!(prompt.contains("Do not scout for or start proactive work"));
+}
+
+#[test]
+fn ambient_prompt_keeps_proactive_scouting_when_enabled() {
+    let prompt = build_ambient_system_prompt_with_policy(
+        &AmbientState::default(),
+        &[],
+        &MemoryGraphHealth::default(),
+        &[],
+        &[],
+        &minimal_budget(),
+        0,
+        true,
+    );
+
+    assert!(prompt.contains("Proactive work: enabled"));
+    assert!(prompt.contains("Scout for proactive work"));
+}

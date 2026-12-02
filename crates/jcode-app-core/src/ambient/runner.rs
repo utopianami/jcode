@@ -860,7 +860,7 @@ impl AmbientRunnerHandle {
 
         let active_sessions = *self.inner.active_user_sessions.read().await;
 
-        let system_prompt = ambient::build_ambient_system_prompt(
+        let system_prompt = ambient::build_ambient_system_prompt_with_policy(
             &state,
             &queue_items,
             &graph_health,
@@ -868,6 +868,7 @@ impl AmbientRunnerHandle {
             &feedback_memories,
             &budget,
             active_sessions,
+            config().ambient.proactive_work,
         );
 
         let initial_message = "Begin your ambient cycle. Check the scheduled queue, assess memory graph health, and plan your work using the `todo` tool.".to_string();
