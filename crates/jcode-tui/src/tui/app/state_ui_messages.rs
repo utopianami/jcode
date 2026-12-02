@@ -289,7 +289,11 @@ impl App {
             .remote_session_id
             .as_deref()
             .unwrap_or(&self.session.id);
-        crate::todo::todo_requires_user_auth(todo)
+        let waits_on_user = crate::todo::todo_requires_user_auth(todo) || {
+            let todos = super::commands::poke_todos(self);
+            crate::todo::todo_waits_on_user(todo, &todos)
+        };
+        waits_on_user
             || todo.assigned_to.as_deref().is_some_and(|assigned| {
                 assigned != session_id
                     && self.remote_swarm_members.iter().any(|member| {

@@ -125,6 +125,85 @@ pub fn todo_requires_user_auth(todo: &TodoItem) -> bool {
             .is_some_and(|required| !required.reason.trim().is_empty())
 }
 
+/// Unfinished work paused for the user: the todo itself requires the user, or
+/// one of its prerequisites does (directly or through other prerequisites).
+/// Prerequisites follow the phase plan: earlier items of the same lane, then
+/// the lane's `lane_after` todos, or every todo of earlier phases when the lane
+/// keeps the default phase barrier. Unstaged todos have no prerequisites, so a
+/// decision never pauses work that does not declare it depends on it.
+pub fn todo_waits_on_user(todo: &TodoItem, todos: &[TodoItem]) -> bool {
+    if !is_incomplete_todo(todo) {
+        return false;
+    }
+    if todo_requires_user_auth(todo) {
+        return true;
+    }
+    let Some(index) = todos
+        .iter()
+        .position(|t| std::ptr::eq(t, todo))
+        .or_else(|| todos.iter().position(|t| t.id == todo.id))
+    else {
+        return false;
+    };
+    let mut memo = vec![None; todos.len()];
+    waits_on_user_at(index, todos, &prerequisite_map(todos), &mut memo)
+}
+
+/// For each todo index, the indices of its direct prerequisites.
+fn prerequisite_map(todos: &[TodoItem]) -> Vec<Vec<usize>> {
+    let refs: Vec<&TodoItem> = todos.iter().collect();
+    let stages = crate::stages::stage_layout(&refs);
+    let mut map = vec![Vec::new(); todos.len()];
+    for (phase, stage) in stages.iter().enumerate() {
+        if stage.number.is_none() {
+            continue;
+        }
+        let earlier: Vec<usize> = stages[..phase]
+            .iter()
+            .filter(|s| s.number.is_some())
+            .flat_map(|s| s.item_indices())
+            .collect();
+        for lane in &stage.lanes {
+            let lane_prereqs: Vec<usize> = match &todos[lane.items[0]].lane_after {
+                Some(ids) => earlier
+                    .iter()
+                    .copied()
+                    .filter(|&i| ids.iter().any(|id| *id == todos[i].id))
+                    .collect(),
+                None => earlier.clone(),
+            };
+            for (position, &item) in lane.items.iter().enumerate() {
+                let mut prereqs = lane_prereqs.clone();
+                if lane.group.is_some() {
+                    prereqs.extend_from_slice(&lane.items[..position]);
+                }
+                map[item] = prereqs;
+            }
+        }
+    }
+    map
+}
+
+/// Edges point to earlier phases or earlier lane items, so recursion ends.
+fn waits_on_user_at(
+    index: usize,
+    todos: &[TodoItem],
+    prereqs: &[Vec<usize>],
+    memo: &mut [Option<bool>],
+) -> bool {
+    if let Some(known) = memo[index] {
+        return known;
+    }
+    let todo = &todos[index];
+    let waits = is_incomplete_todo(todo)
+        && (todo_requires_user_auth(todo)
+            || prereqs[index]
+                .iter()
+                .any(|&p| waits_on_user_at(p, todos, prereqs, memo)));
+    memo[index] = Some(waits);
+    waits
+}
+
 /// Persistent side effects a decision requires. Apply them whether or not a
 /// follow-up was produced: an empty digest still consumes the observation log.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,7 +401,7 @@ impl FollowUpPolicy {
             .iter()
             .copied()
             .filter(|todo| {
-                !todo_requires_user_auth(todo)
+                !todo_waits_on_user(todo, &snapshot.todos)
                     && !todo
                         .assigned_to
                         .as_ref()

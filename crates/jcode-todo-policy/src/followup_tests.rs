@@ -951,3 +951,76 @@ fn documented_stop_exempts_its_todos_from_validation_nudges() {
         followup.message
     );
 }
+
+fn staged(content: &str, stage: u32, lane: &str) -> TodoItem {
+    TodoItem {
+        stage: Some(stage),
+        group: Some(lane.into()),
+        ..todo(content, "pending")
+    }
+}
+
+fn ask(mut item: TodoItem) -> TodoItem {
+    item.requires_user_auth = Some(crate::TodoUserAuth {
+        reason: "Postgres or SQLite?".into(),
+    });
+    item
+}
+
+#[test]
+fn work_that_depends_on_a_user_decision_pauses_with_it() {
+    // Phase 1: the decision, and an independent lane.
+    // Phase 2: one lane behind the phase barrier (depends on everything in
+    // phase 1), one lane that names only the independent work.
+    let decision = ask(staged("pick-db", 1, "db"));
+    let schema = staged("write-schema", 1, "db"); // later in the decision's lane
+    let docs = staged("write-docs", 1, "docs");
+    let migrate = staged("migrate", 2, "rollout"); // phase barrier
+    let mut lint = staged("lint-docs", 2, "lint");
+    lint.lane_after = Some(vec!["write-docs".into()]);
+    let mut seed = staged("seed-data", 3, "seed"); // transitively behind pick-db
+    seed.lane_after = Some(vec!["migrate".into()]);
+    let todos = vec![decision, schema, docs, migrate, lint, seed];
+
+    let paused: Vec<_> = todos
+        .iter()
+        .filter(|t| todo_waits_on_user(t, &todos))
+        .map(|t| t.id.as_str())
+        .collect();
+    assert_eq!(paused, ["pick-db", "write-schema", "migrate", "seed-data"]);
+
+    let mut policy = FollowUpPolicy::new(true);
+    let followup = policy.decide(&snapshot(todos.clone())).follow_up.unwrap();
+    assert_eq!(followup.kind, FollowUpKind::IncompleteTodos);
+    for id in ["write-docs", "lint-docs"] {
+        assert!(followup.message.contains(id), "{}", followup.message);
+    }
+    for id in ["pick-db", "write-schema", "migrate", "seed-data"] {
+        assert!(!followup.message.contains(id), "{}", followup.message);
+    }
+
+    // Once only decision-dependent work is left, stop and wait for the user.
+    let waiting: Vec<_> = todos
+        .into_iter()
+        .map(|mut t| {
+            if matches!(t.id.as_str(), "write-docs" | "lint-docs") {
+                t.status = "completed".into();
+            }
+            t
+        })
+        .collect();
+    let mut policy = FollowUpPolicy::new(true);
+    assert_eq!(policy.decide(&snapshot(waiting)), Decision::default());
+}
+
+#[test]
+fn unstaged_todos_do_not_wait_on_an_unrelated_decision() {
+    let todos = vec![
+        ask(todo("pick-db", "pending")),
+        todo("write-docs", "pending"),
+    ];
+    assert!(!todo_waits_on_user(&todos[1], &todos));
+    let mut policy = FollowUpPolicy::new(true);
+    let followup = policy.decide(&snapshot(todos)).follow_up.unwrap();
+    assert!(followup.message.contains("write-docs"));
+}

@@ -142,9 +142,7 @@ fn blocked_reason_lives_below_response_not_in_pinned_todos() {
         .map(extract_line_text)
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(
-        text.find("The launcher is repaired.").unwrap() < text.find("Needs you:").unwrap()
-    );
+    assert!(text.find("The launcher is repaired.").unwrap() < text.find("Needs you:").unwrap());
     assert!(text.contains(reason));
     assert_eq!(text.matches(reason).count(), 1);
 

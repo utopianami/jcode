@@ -661,7 +661,7 @@ fn todo_display_status(todo: &crate::todo::TodoItem) -> String {
 }
 
 /// The worker as a whole is paused for the user only when every unfinished
-/// item needs authorization. Independent pending/running work stays actionable.
+/// item needs the user or depends on an item that does. Independent pending/running work stays actionable.
 pub(super) fn todo_runtime_projection(
     todos: &[crate::todo::TodoItem],
 ) -> (Vec<String>, Option<String>) {
@@ -673,7 +673,7 @@ pub(super) fn todo_runtime_projection(
     let reason = (!unfinished.is_empty()
         && unfinished
             .iter()
-            .all(|todo| crate::todo::todo_requires_user_auth(todo)))
+            .all(|todo| crate::todo::todo_waits_on_user(todo, todos)))
     .then(|| {
         unfinished
             .iter()

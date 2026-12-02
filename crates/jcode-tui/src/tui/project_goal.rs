@@ -23,7 +23,9 @@ struct Cached {
 static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
 
 fn goal_for(working_dir: &str) -> Option<GoalDisplay> {
-    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(cached) = cache.as_ref()
         && cached.dir == working_dir
         && cached.read_at.elapsed() < REFRESH

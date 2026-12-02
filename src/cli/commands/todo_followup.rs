@@ -88,7 +88,7 @@ pub(super) fn run_actionable_todos(
         .iter()
         .filter(|todo| {
             !crate::todo::is_incomplete_todo(todo)
-                || (!crate::todo::todo_requires_user_auth(todo)
+                || (!crate::todo::todo_waits_on_user(todo, todos)
                     && !crate::todo::todo_goal_cannot_complete(todo, &goals)
                     && !crate::todo::todo_waits_on_running_task(todo, |id| {
                         crate::todo::await_dependency::running(

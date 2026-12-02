@@ -371,6 +371,7 @@ fn pause_schema_is_shared_strict_and_carries_the_guidance() {
     assert!(auth.contains("a decision or answer only the user can give"));
     assert!(auth.contains("Retries and waits on other agents"));
     assert!(auth.contains("use waiting_on"));
+    assert!(auth.contains("Work after it in the plan pauses too"));
     let goal = &properties["goals"]["items"]["properties"]["cannot_complete"];
     assert_eq!(goal["type"], "string");
     let goal = goal["description"].as_str().unwrap();

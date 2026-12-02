@@ -1086,7 +1086,7 @@ impl Tool for TodoTool {
                             },
                             "requires_user_auth": {
                                 "type": ["object", "null"],
-                                "description": "Pause until the user does something only they can do: a login, 2FA prompt, or credential you have no access to, or a decision or answer only the user can give. Retries and waits on other agents do not qualify (use waiting_on); a todo with neither pause stays yours to continue. null clears.",
+                                "description": "Pause until the user does something only they can do: a login, 2FA prompt, or credential, or a decision or answer only the user can give. Retries and waits on other agents do not qualify (use waiting_on). Work after it in the plan pauses too; other todos stay yours. null clears.",
                                 "required": ["reason"],
                                 "additionalProperties": false,
                                 "properties": {

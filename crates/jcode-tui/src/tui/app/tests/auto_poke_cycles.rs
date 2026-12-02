@@ -410,3 +410,36 @@ fn stale_incomplete_todo_poke_is_dropped_once_todos_are_done() {
         assert_eq!(open_case.len(), 1, "poke is kept while todos are open");
     });
 }
+
+#[test]
+fn decision_pauses_dependent_lane_but_pokes_independent_lane() {
+    with_temp_jcode_home(|| {
+        let mut app = create_test_app();
+        app.auto_poke_incomplete_todos = true;
+        let item = |id: &str, stage: u32, lane: &str| crate::todo::TodoItem {
+            id: id.into(),
+            content: id.into(),
+            status: "pending".into(),
+            priority: "high".into(),
+            stage: Some(stage),
+            group: Some(lane.into()),
+            ..Default::default()
+        };
+        let mut decision = item("pick-db", 1, "db");
+        decision.requires_user_auth = Some(crate::todo::TodoUserAuth {
+            reason: "Postgres or SQLite?".into(),
+        });
+        let todos = vec![
+            decision,
+            item("write-schema", 1, "db"),
+            item("write-docs", 1, "docs"),
+        ];
+        crate::todo::save_todos(&app.session.id, &todos).unwrap();
+        assert!(app.schedule_auto_poke_followup_if_needed());
+        assert_eq!(app.queued_messages.len(), 1);
+        let message = &app.queued_messages[0];
+        assert!(message.contains("write-docs"), "{message}");
+        assert!(!message.contains("write-schema"), "{message}");
+        assert!(!message.contains("pick-db"), "{message}");
+    });
+}
