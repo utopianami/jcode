@@ -1589,9 +1589,9 @@ dependencies = [
 
 [[package]]
 name = "cookie"
-version = "0.18.2"
+version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a373e3602691c3cdea496d2f0ee5935151e6168fe87739483c463db1b2f2f87"
+checksum = "d55f2d6c30eeec7d5c6f98bd4395d4abb1895629eab97ee6522d340623615f8a"
 dependencies = [
  "percent-encoding",
  "time",
@@ -1904,9 +1904,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
@@ -3626,7 +3626,7 @@ checksum = "92ecc6618181def0457392ccd0ee51198e065e016d1d527a7ac1b6dc7c1f09d2"
 
 [[package]]
 name = "jcode"
-version = "1.2.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -4209,19 +4209,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "chrono",
  "jcode-base",
  "jcode-message-types",
  "jcode-provider-antigravity",
  "jcode-provider-core",
- "jcode-provider-gemini",
- "jcode-schema-dialect",
- "reqwest 0.12.28",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-stream",
- "uuid",
 ]
 
 [[package]]
@@ -4587,7 +4582,6 @@ dependencies = [
  "crossterm 0.28.1",
  "jcode-serverless",
  "ratatui 0.29.0",
- "serde",
  "serde_json",
  "unicode-width 0.2.0",
 ]

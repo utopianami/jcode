@@ -242,7 +242,12 @@ pub(super) fn inventory_lines(
             .unwrap_or(&host)
             .to_string();
         let stored = std::env::var(crate::serverless_client::SERVERLESS_STORED_PROVIDERS_ENV)
-            .unwrap_or_default();
+            .unwrap_or_else(|error| {
+                if matches!(error, std::env::VarError::NotUnicode(_)) {
+                    crate::logging::debug("Stored serverless provider list is not Unicode");
+                }
+                String::new()
+            });
         let vault_text = if stored.trim().is_empty() {
             "none".to_string()
         } else {
@@ -252,7 +257,10 @@ pub(super) fn inventory_lines(
             0,
             Line::from(vec![
                 Span::styled("● ", Style::default().fg(rgb(100, 200, 100))),
-                Span::styled(format!("serverless {host}"), Style::default().fg(rgb(186, 139, 255))),
+                Span::styled(
+                    format!("serverless {host}"),
+                    Style::default().fg(rgb(186, 139, 255)),
+                ),
                 Span::styled(
                     format!(" · vault: {vault_text} + local"),
                     Style::default().fg(dim_color()),
@@ -405,16 +413,12 @@ pub(super) fn load_inventory() -> Inventory {
 /// meters them by. Models that share a remaining fraction and reset time draw
 /// from one pool, so a row shows a handful of limits instead of every model.
 fn load_antigravity_quota() -> Option<AntigravityQuota> {
-    if !crate::auth::antigravity::has_cached_auth() {
+    if !crate::auth::antigravity::official_cli_available() {
         return None;
     }
-    let email = match crate::auth::antigravity::load_tokens() {
-        Ok(tokens) => tokens.email,
-        Err(error) => {
-            crate::logging::debug(&format!("Header Antigravity tokens unavailable: {error}"));
-            None
-        }
-    };
+    // ACP owns the account session and does not expose an account identity.
+    // Never extract legacy OAuth tokens while probing header inventory.
+    let email = None;
     let models = match crate::provider::antigravity::load_persisted_catalog() {
         Some(catalog) => catalog.models,
         None => Vec::new(),
