@@ -880,3 +880,19 @@ fn prompt_guidance_missing_or_unreadable_project_keeps_global_content() {
         }
     });
 }
+
+#[test]
+fn questions_get_answers_and_agreement_comes_before_work() {
+    let prompt = DEFAULT_SYSTEM_PROMPT;
+    assert!(
+        !prompt.contains("Do things before you are asked"),
+        "conflicts with answering a question before acting"
+    );
+    assert!(prompt.contains(
+        "When the user asks a question or your opinion, answer it with your reasons and end the turn."
+    ));
+    assert!(prompt.contains("Do not start work until the user agrees to the direction"));
+    assert!(prompt.contains("do not move to the next step without that agreement"));
+    assert!(prompt.contains("list what you read fully, partly, and not at all"));
+    assert!(prompt.contains("Once the direction is agreed, keep working without asking again."));
+}
