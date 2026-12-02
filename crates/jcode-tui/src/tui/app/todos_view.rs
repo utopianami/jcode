@@ -811,7 +811,7 @@ fn format_todo_compact_markdown(todo: &TodoItem) -> String {
         .unwrap_or_default();
     let blocker_detail = if crate::todo::todo_requires_user_auth(todo) {
         match todo.requires_user_auth.as_ref() {
-            Some(blocker) => format!("\n  ✋ **Needs your login**: {}\n", blocker.reason),
+            Some(blocker) => format!("\n  ✋ **Needs you**: {}\n", blocker.reason),
             None => {
                 crate::logging::warn("Todo requires user authorization without a reason");
                 String::new()

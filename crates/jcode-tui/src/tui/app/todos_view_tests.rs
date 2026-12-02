@@ -111,7 +111,7 @@ fn complete_blocker_panel_preserves_reason_and_invalidates_cache() {
     assert_ne!(before, after);
     let markdown = format_todo_compact_markdown(&item);
     assert!(markdown.contains("✋"));
-    assert!(markdown.contains("Needs your login"));
+    assert!(markdown.contains("**Needs you**:"));
     assert!(!markdown.contains("Approve access"));
     assert!(markdown.contains("Keep this entire explanation."));
     item.requires_user_auth.as_mut().unwrap().reason.push('!');

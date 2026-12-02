@@ -1300,7 +1300,7 @@ fn complete_blocker_row_precedes_background_clock_and_preserves_reason() {
     assert!(
         !render_todo_card_item_line(&todo, "", 240)
             .to_string()
-            .contains("Needs your login")
+            .contains("Needs you")
     );
     for status in ["completed", "cancelled"] {
         todo.status = status.into();
@@ -1325,7 +1325,7 @@ fn user_auth_detail_names_the_authorization_and_flattens_the_reason() {
     };
     assert_eq!(
         todo_complete_blocker_detail(&todo),
-        "Needs your login: Log in to the deploy dashboard"
+        "Needs you: Log in to the deploy dashboard"
     );
 }
 

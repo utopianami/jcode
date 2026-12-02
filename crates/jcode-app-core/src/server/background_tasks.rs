@@ -682,7 +682,7 @@ pub(super) fn todo_runtime_projection(
             .collect::<Vec<_>>()
             .join("; ")
     })
-    .map(|reason| format!("Needs your login: {reason}"));
+    .map(|reason| format!("Needs you: {reason}"));
     (statuses, reason)
 }
 

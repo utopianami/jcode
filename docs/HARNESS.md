@@ -213,7 +213,7 @@ A todo has no "blocked" state. An unfinished todo keeps receiving automatic cont
 | Field | Level | Pauses until | Use for |
 | --- | --- | --- | --- |
 | `waiting_on: {ids, reason}` | todo | the listed background tasks or `await_members` waits finish | work that is already running somewhere else |
-| `requires_user_auth: {reason}` | todo | the user authenticates and the field is cleared with `null` | a login, 2FA prompt, or credential the agent has no access to |
+| `requires_user_auth: {reason}` | todo | the user authenticates and the field is cleared with `null` | a login, 2FA prompt, or credential the agent has no access to, or a decision or answer only the user can give |
 | `cannot_complete: "<reason>"` | goal | the reason is cleared with `""` | a goal that is genuinely impossible |
 
 ```json
@@ -228,7 +228,7 @@ A todo has no "blocked" state. An unfinished todo keeps receiving automatic cont
 }
 ```
 
-These are conditions on unfinished work, not lifecycle statuses: keep the todo pending or in progress. A failed command, a retry, an approval, or a decision is not a reason to pause: `requires_user_auth` is only for authentication the agent cannot perform itself. `waiting_on` also accepts a bare list of IDs. Both todo pauses clear automatically when the todo is completed or cancelled.
+These are conditions on unfinished work, not lifecycle statuses: keep the todo pending or in progress. A failed command or a retry is not a reason to pause: `requires_user_auth` is for what only the user can do, authentication the agent cannot perform itself or a decision or answer only the user can give. Its row shows as "✋ Needs you" right above the input box. `waiting_on` also accepts a bare list of IDs. Both todo pauses clear automatically when the todo is completed or cancelled.
 
 The TUI shows the waiting reason on the todo row, marks a required login with **✋ Needs your login**, and lists a goal that cannot complete in the footer above the composer. Independent work stays actionable in every case.
 

@@ -286,7 +286,7 @@ async fn user_auth_cli_pauses_only_that_todo_and_keeps_peers_actionable() {
     let notice = run_blocked_notice(&[blocked.clone()], &[]).unwrap();
     assert_eq!(
         notice,
-        "✋ Needs your login.\nblocked: Required source data no longer exists"
+        "✋ Needs you.\nblocked: Required source data no longer exists"
     );
 
     let independent = dependency_todo("independent", &[]);
@@ -322,7 +322,7 @@ fn cli_notice_reports_user_auth_and_goal_that_cannot_complete() {
     // The declared goal covers only its own group's todos.
     assert!(run_cannot_complete_notice(&[blocked.clone()], &goals).is_none());
     let notice = run_blocked_notice(&[blocked.clone(), abandoned.clone()], &goals).unwrap();
-    assert!(notice.contains("Needs your login."));
+    assert!(notice.contains("Needs you."));
     assert!(notice.contains("Goal cannot be completed."));
     assert!(notice.contains("Source data was deleted upstream"));
     for status in ["completed", "cancelled"] {

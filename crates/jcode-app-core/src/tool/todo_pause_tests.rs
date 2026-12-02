@@ -366,8 +366,10 @@ fn pause_schema_is_shared_strict_and_carries_the_guidance() {
     let auth = update["requires_user_auth"]["description"]
         .as_str()
         .unwrap();
-    assert!(auth.starts_with("Pause until the user completes an authentication"));
-    assert!(auth.contains("Approvals, decisions, retries"));
+    assert!(auth.starts_with("Pause until the user does something only they can do"));
+    assert!(auth.contains("a login, 2FA prompt, or credential"));
+    assert!(auth.contains("a decision or answer only the user can give"));
+    assert!(auth.contains("Retries and waits on other agents"));
     assert!(auth.contains("use waiting_on"));
     let goal = &properties["goals"]["items"]["properties"]["cannot_complete"];
     assert_eq!(goal["type"], "string");
