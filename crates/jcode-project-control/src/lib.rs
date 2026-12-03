@@ -62,6 +62,17 @@ const DEFAULT_EVALUATE_TIMEOUT_SECS: u64 = 900;
 /// Exit code of the evaluate command that means "the result is rejected". Zero
 /// accepts. Anything else means the evaluation itself could not be carried out.
 const EVALUATE_REJECTED: i32 = 1;
+/// Exit code of the evaluate command that means "rejected, and the verify
+/// command itself does not test the goal". Only the user can change that
+/// command, so the user is told at once (not after the rejection limit).
+const EVALUATE_VERIFY_INADEQUATE: i32 = 3;
+/// Exit code of the verify command that means "an outside cause stops the
+/// check" (a login the user has to do, a service down for maintenance): the
+/// model cannot fix it, so the result goes to the user instead (EX_TEMPFAIL).
+pub const VERIFY_OUTSIDE_CAUSE: i32 = 75;
+/// What the user was already told, so the same thing is not sent twice. Kept
+/// when the user speaks (unlike the failure counts in `gate-state.json`).
+const ALERTS_FILE: &str = "gate-alerts.json";
 /// Last line of a notice that hands the problem to the user.
 const CONTINUE_OR_PAUSE: &str = "Send a message to continue, or run `jcode-harness goal pause` in your terminal to switch the check off.";
 /// Last line of the notice when the evaluator itself could not run.
@@ -78,8 +89,17 @@ pub enum GateOutcome {
     /// one. The goal is now `done`.
     Passed { notice: String },
     /// The verify command failed, or the evaluator rejected the result. Send
-    /// `message` to the model and keep working.
-    Failed { message: String, notice: String },
+    /// `message` to the model and keep working. `alert`, when present, also
+    /// goes to the user (a part only the user can fix).
+    Failed {
+        message: String,
+        notice: String,
+        alert: Option<String>,
+    },
+    /// An outside cause the model cannot fix (verify exit
+    /// [`VERIFY_OUTSIDE_CAUSE`]). Nothing goes to the model. Show `notice`, and
+    /// send it to the user's channels when `alert` (not sent before).
+    NeedsUser { notice: String, alert: bool },
     /// No progress (the same failure over and over, repeated rejections), or
     /// the evaluation could not run. Stop and tell the user.
     Stalled { notice: String },
@@ -252,6 +272,76 @@ pub fn error_retry_delay(attempt: u32) -> Option<Duration> {
     })
 }
 
+/// Identity of a git work tree's content: HEAD, the status, the diff against
+/// HEAD, and size and modification time of untracked files. The harness's own
+/// `.harness/` files are left out (the gate writes its logs there). `None`
+/// outside a git work tree, so callers fall back to their old behaviour.
+pub fn worktree_fingerprint(dir: &Path) -> Option<String> {
+    let git = |args: &[&str]| -> Option<Vec<u8>> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        output.status.success().then_some(output.stdout)
+    };
+    let top = String::from_utf8(git(&["rev-parse", "--show-toplevel"])?).ok()?;
+    let top = PathBuf::from(top.trim());
+    const SCOPE: [&str; 3] = ["--", ":(top)", ":(top,exclude,glob)**/.harness/**"];
+    let head = git(&["rev-parse", "-q", "--verify", "HEAD"]).unwrap_or_default();
+    let mut status_args = vec!["status", "--porcelain=v1", "-z", "--untracked-files=all"];
+    status_args.extend(SCOPE);
+    let status = git(&status_args)?;
+    let mut diff_args = vec!["diff", "--no-ext-diff", "--binary"];
+    if !head.is_empty() {
+        diff_args.push("HEAD");
+    }
+    diff_args.extend(SCOPE);
+    let diff = git(&diff_args).unwrap_or_default();
+    let mut hash = Fnv::new();
+    hash.add(&head);
+    hash.add(&status);
+    hash.add(&diff);
+    for entry in status.split(|byte| *byte == 0) {
+        let Some(path) = entry.strip_prefix(b"?? ") else {
+            continue;
+        };
+        let path = top.join(String::from_utf8_lossy(path).as_ref());
+        if let Ok(meta) = fs::metadata(&path) {
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            hash.add(format!("{}:{modified}", meta.len()).as_bytes());
+        }
+    }
+    Some(hash.hex())
+}
+
+struct Fnv(u64);
+
+impl Fnv {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+    fn add(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 ^= u64::from(*byte);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        // Separator, so ("ab", "c") and ("a", "bc") differ.
+        self.0 ^= 0xff;
+        self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    fn hex(&self) -> String {
+        format!("{:016x}", self.0)
+    }
+}
+
 fn evaluate_in(
     cwd: &Path,
     session: &str,
@@ -262,6 +352,38 @@ fn evaluate_in(
     let Some((_, found)) = find_goal(cwd, session, registry) else {
         return GateOutcome::NotApplicable;
     };
+    // Running the check again on the same files gives the same answer, so a
+    // check that did not pass is not repeated until something changed. The
+    // user speaking clears the record (`note_user_turn`): they may have fixed
+    // an outside cause, so the check runs once more then.
+    let tree = worktree_fingerprint(&found.root);
+    let state_path = found.root.join(HARNESS_DIR).join(STATE_FILE);
+    if let Some(tree) = &tree
+        && read_json(&state_path).and_then(|state| state.get("tree").cloned()) == Some(json!(tree))
+    {
+        return GateOutcome::NotApplicable;
+    }
+    let outcome = run_gate(&found, session, cancel, progress);
+    // A goal that passed has no state file any more: nothing to remember.
+    if let Some(tree) = tree
+        && !matches!(
+            outcome,
+            GateOutcome::Passed { .. } | GateOutcome::NotApplicable
+        )
+        && let Some(mut state) = read_json(&state_path)
+    {
+        state["tree"] = json!(tree);
+        let _ = write_atomic(&state_path, &format!("{state}\n"));
+    }
+    outcome
+}
+
+fn run_gate(
+    found: &Goal,
+    session: &str,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(String),
+) -> GateOutcome {
     // One verify run per project at a time: two sessions must not interleave
     // their output file, failure counts or the final status change.
     let lock = project_lock(&found.root);
@@ -274,6 +396,11 @@ fn evaluate_in(
     let harness = goal.root.join(HARNESS_DIR);
     // A real check is about to run: an earlier postponement is over.
     let _ = fs::remove_file(harness.join(WAITING_FILE));
+    progress(format!(
+        "Checking the project goal before stopping: running `{}` in {} (live output: .harness/{OUTPUT_FILE})",
+        goal.verify,
+        goal.root.display()
+    ));
     let verify = CommandSpec {
         command: &goal.verify,
         what: "verify command",
@@ -333,6 +460,9 @@ fn evaluate_in(
     }
 
     let print = fingerprint(run.exit_code, &run.tail);
+    if run.exit_code == Some(VERIFY_OUTSIDE_CAUSE) && !run.timed_out {
+        return outside_cause(&harness, &goal, &previous, session, &now, &run, &print);
+    }
     let same = if previous.get("fingerprint").and_then(Value::as_str) == Some(print.as_str()) {
         count(&previous, "same_failures") + 1
     } else {
@@ -392,6 +522,7 @@ fn evaluate_in(
         String::new()
     };
     GateOutcome::Failed {
+        alert: None,
         message: format!(
             "{VERIFY_FAILED_PREFIX}: the project goal is not met yet (failed check {total}, {same} in a row with this result).\n\n\
              Goal: {}\n\
@@ -454,7 +585,8 @@ fn evaluation_outcome(
         }
         return GateOutcome::Passed { notice };
     }
-    if judged.exit_code != Some(EVALUATE_REJECTED) || judged.timed_out {
+    let inadequate = judged.exit_code == Some(EVALUATE_VERIFY_INADEQUATE) && !judged.timed_out;
+    if (judged.exit_code != Some(EVALUATE_REJECTED) && !inadequate) || judged.timed_out {
         append_log(harness, now, session, "evaluate", judged, "unavailable", "");
         let _ = write_atomic(
             &harness.join(STATE_FILE),
@@ -506,9 +638,29 @@ fn evaluation_outcome(
         session,
         "evaluate",
         judged,
-        if stalled { "stalled" } else { "rejected" },
+        if stalled {
+            "stalled"
+        } else if inadequate {
+            "verify_inadequate"
+        } else {
+            "rejected"
+        },
         "",
     );
+    // Only the user can change the verify command: tell them at the first
+    // rejection that says it is too weak, once per verify command.
+    let alert = (inadequate
+        && first_alert(harness, "verify_inadequate", &goal.verify))
+    .then(|| {
+        format!(
+            "The evaluator says the verify command does not really test the goal. Only you can change it.\n\
+             Goal: {}\nVerify: {}\nEvaluator's report:\n{}\nFull verdict: .harness/evaluation.json\n\
+             To change it, in your terminal: jcode-harness goal set --verify \"<new command>\" \"<goal>\" (the work goes on meanwhile).",
+            one_line(&goal.text, 300),
+            goal.verify,
+            last_lines(report, 25),
+        )
+    });
     if stalled {
         return GateOutcome::Stalled {
             notice: format!(
@@ -532,17 +684,77 @@ fn evaluation_outcome(
              Fix every point it lists in the files themselves, then stop: the harness reruns the verify command and the evaluation. \
              Do not change files only to look compliant, and do not weaken any check. \
              If a point is factually wrong, say exactly why with evidence (file and line) and still fix the others. \
-             Do not edit the goal, the requirements, the verify command or locked files. Only the user can.",
+             Do not edit the goal, the requirements, the verify command or locked files. Only the user can.{}",
             goal.text,
             goal.requirements_paragraph(),
             report,
+            if inadequate {
+                "\n\nThe evaluator also found the verify command too weak. Changing it is for only the user, \
+                 and the harness has told them. Do not wait for their answer: fix the other points now."
+            } else {
+                ""
+            },
         ),
+        alert,
         notice: format!(
             "Independent evaluation rejected the result ({}). Continuing toward: {}",
             judged.describe(),
             one_line(&goal.text, 160)
         ),
     }
+}
+
+/// The verify command reported an outside cause: record it, tell the user once,
+/// and leave the model out of it.
+fn outside_cause(
+    harness: &Path,
+    goal: &Goal,
+    previous: &Value,
+    session: &str,
+    now: &str,
+    run: &CommandRun,
+    print: &str,
+) -> GateOutcome {
+    let _ = write_atomic(
+        &harness.join(STATE_FILE),
+        &format!(
+            "{}\n",
+            json!({
+                "fingerprint": print,
+                "same_failures": 0,
+                "total_failures": count(previous, "total_failures"),
+                "evaluation_rejections": count(previous, "evaluation_rejections"),
+                "stopped": true,
+                "updated_at": now,
+            })
+        ),
+    );
+    append_log(harness, now, session, "verify", run, "external", print);
+    let alert = first_alert(harness, "external", print);
+    GateOutcome::NeedsUser {
+        notice: format!(
+            "The goal check stopped on an outside cause the model cannot fix ({}). It was not passed to the model.\n\
+             Goal: {}\nVerify: {}\nLast output:\n{}\n\
+             Fix the cause, then send any message: the check runs again.",
+            run.describe(),
+            one_line(&goal.text, 300),
+            goal.verify,
+            last_lines(&run.tail, 15),
+        ),
+        alert,
+    }
+}
+
+/// Whether `value` is new for `key` in the alerts file. Records it when new.
+fn first_alert(harness: &Path, key: &str, value: &str) -> bool {
+    let path = harness.join(ALERTS_FILE);
+    let mut alerts = read_json(&path).unwrap_or_else(|| json!({}));
+    if alerts.get(key).and_then(Value::as_str) == Some(value) {
+        return false;
+    }
+    alerts[key] = json!(value);
+    let _ = write_atomic(&path, &format!("{alerts}\n"));
+    true
 }
 
 fn mark_done(harness: &Path, goal_value: &mut Value, now: &str) -> std::io::Result<()> {
@@ -640,6 +852,11 @@ pub fn goal_display(cwd: &Path) -> Option<GoalDisplay> {
                 text: format!("goal done{step}: {goal}"),
             })
         }
+        // Written by an agent, not yet approved by the user: the gate does not run it.
+        "draft" => Some(GoalDisplay {
+            state: GoalState::Stopped,
+            text: format!("goal draft{step}: {goal} · needs you: jcode-harness goal approve"),
+        }),
         "paused" => Some(GoalDisplay {
             state: GoalState::Paused,
             text: format!("goal paused{step}: {goal}"),

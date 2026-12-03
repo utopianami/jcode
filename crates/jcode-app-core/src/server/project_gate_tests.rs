@@ -627,3 +627,75 @@ async fn background_work_no_todo_waits_for_does_not_postpone_the_check() {
     assert_eq!(verify_runs(&project), 2, "the failure, then the pass");
     assert_eq!(goal_status(&project), "done");
 }
+
+fn git_init(dir: &Path) {
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A", "--", ".", ":(exclude).harness"][..],
+        &["commit", "-qm", "first", "--allow-empty"][..],
+    ] {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+}
+
+/// The user asked something and the answer changed no file: nothing is pushed
+/// to the model (no goal check, no todo reminder), whatever state the goal is in.
+#[tokio::test]
+async fn a_turn_that_changed_no_file_after_the_user_spoke_is_left_alone() {
+    let home = TestHome::new();
+    let project = home.project();
+    git_init(&project);
+    let provider = ClaimsDoneProvider::default();
+    let mut agent = agent_in(&project, &provider);
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    super::note_user_turn(&agent);
+    run_followups(&mut agent, tx.clone()).await.unwrap();
+    assert!(provider.prompts.lock().unwrap().is_empty());
+    assert_eq!(verify_runs(&project), 0);
+
+    // Once the turn did change a file, the gate works as before.
+    std::fs::write(project.join("notes.txt"), "work").unwrap();
+    run_followups(&mut agent, tx).await.unwrap();
+    assert!(verify_runs(&project) >= 1);
+    assert!(
+        provider.prompts.lock().unwrap()[0].contains(jcode_project_control::VERIFY_FAILED_PREFIX)
+    );
+}
+
+/// A turn that changed no file but did change the todo plan (the user said
+/// "go ahead" and the model only planned) is still work, so it is followed up.
+#[tokio::test]
+async fn a_turn_that_only_changed_todos_after_the_user_spoke_is_followed_up() {
+    let home = TestHome::new();
+    let project = home.project();
+    git_init(&project);
+    let provider = ClaimsDoneProvider::default();
+    let mut agent = agent_in(&project, &provider);
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    super::note_user_turn(&agent);
+    crate::todo::save_todos(
+        agent.session_id(),
+        &[crate::todo::TodoItem {
+            id: "plan".into(),
+            content: "write the parser".into(),
+            status: "pending".into(),
+            priority: "high".into(),
+            ..Default::default()
+        }],
+    )
+    .unwrap();
+    run_followups(&mut agent, tx).await.unwrap();
+    assert!(!provider.prompts.lock().unwrap().is_empty());
+}

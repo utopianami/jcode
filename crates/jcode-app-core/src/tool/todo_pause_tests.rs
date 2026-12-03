@@ -45,7 +45,7 @@ async fn requires_user_auth_validates_updates_clears_and_ends_with_the_todo() {
     let dir = tempfile::tempdir().unwrap();
     crate::env::set_var("JCODE_HOME", dir.path());
     let tool = TodoTool::new();
-    let auth = json!({"reason":"Log in to the deploy dashboard"});
+    let auth = json!({"reason":"Log in to the deploy dashboard", "kind":"login_or_secret"});
     tool.execute(json!({"add":[item(json!({}))]}), context())
         .await
         .unwrap();
@@ -351,7 +351,10 @@ fn pause_schema_is_shared_strict_and_carries_the_guidance() {
         assert!(canonical["description"].is_string());
     }
     assert_eq!(update["waiting_on"]["required"], json!(["ids", "reason"]));
-    assert_eq!(update["requires_user_auth"]["required"], json!(["reason"]));
+    assert_eq!(
+        update["requires_user_auth"]["required"],
+        json!(["reason", "kind"])
+    );
     for removed in [
         "completely_blocked",
         "external_blocker",
@@ -367,8 +370,9 @@ fn pause_schema_is_shared_strict_and_carries_the_guidance() {
         .as_str()
         .unwrap();
     assert!(auth.starts_with("Pause until the user does something only they can do"));
-    assert!(auth.contains("a login, 2FA prompt, or credential"));
-    assert!(auth.contains("a decision or answer only the user can give"));
+    // Only the user's own kinds of decision; the rest is settled by two models.
+    assert!(auth.contains("login_or_secret"));
+    assert!(auth.contains("jcode-harness decide"));
     assert!(auth.contains("Retries and waits on other agents"));
     assert!(auth.contains("use waiting_on"));
     assert!(auth.contains("Work after it in the plan pauses too"));
@@ -378,4 +382,54 @@ fn pause_schema_is_shared_strict_and_carries_the_guidance() {
     assert!(goal.contains("genuinely impossible"));
     assert!(goal.contains("Not for failures you can retry or work around"));
     assert!(!schema.to_string().contains("review_at"));
+}
+
+/// Needs-you is only for what the user alone can decide or do. The model names
+/// which of the four it is. Everything else goes to `jcode-harness decide`.
+#[tokio::test]
+async fn requires_user_auth_needs_one_of_the_four_kinds() {
+    let _lock = crate::storage::lock_test_env();
+    let _home = HomeGuard(std::env::var_os("JCODE_HOME"));
+    let dir = tempfile::tempdir().unwrap();
+    crate::env::set_var("JCODE_HOME", dir.path());
+    let tool = TodoTool::new();
+    tool.execute(json!({"add":[item(json!({}))]}), context())
+        .await
+        .unwrap();
+    for bad in [
+        json!({"reason":"A or B?"}),
+        json!({"reason":"A or B?", "kind":"preference"}),
+    ] {
+        let error = tool
+            .execute(
+                json!({"update":[{"id":"a", "requires_user_auth":bad}]}),
+                context(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("jcode-harness decide"), "{error}");
+        assert!(load_todos(SESSION).unwrap()[0].requires_user_auth.is_none());
+    }
+    tool.execute(
+        json!({"update":[{"id":"a", "requires_user_auth":{"reason":"Log in to Valley", "kind":"login_or_secret"}}]}),
+        context(),
+    )
+    .await
+    .unwrap();
+    let stored = load_todos(SESSION).unwrap();
+    let reason = &stored[0].requires_user_auth.as_ref().unwrap().reason;
+    assert!(reason.starts_with("[로그인·비밀값] "), "{reason}");
+    // A stored item comes back with its label and no kind: still valid, not labelled twice.
+    let mut again = serde_json::to_value(&stored[0]).unwrap();
+    again["requires_user_auth"] = json!({"reason": reason});
+    tool.execute(json!({"todos":[again]}), context())
+        .await
+        .unwrap();
+    let reason2 = load_todos(SESSION).unwrap()[0]
+        .requires_user_auth
+        .clone()
+        .unwrap()
+        .reason;
+    assert_eq!(&reason2, reason);
 }

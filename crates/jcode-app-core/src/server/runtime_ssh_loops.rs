@@ -518,6 +518,12 @@ pub(super) async fn run_reserved_followups(
         if agent.graceful_shutdown_signal().is_set() {
             return Ok(());
         }
+        if super::project_gate::unchanged_since_user_turn(agent) {
+            crate::logging::info(&format!(
+                "AUTO_POKE_DECISION owner=daemon session={session_id} action=stop reason=no_file_changed_since_user_turn"
+            ));
+            return Ok(());
+        }
         let mut snapshot = snapshot(&session_id)?;
         snapshot.running_workers = snapshot
             .todos

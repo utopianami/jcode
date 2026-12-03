@@ -79,6 +79,9 @@ fn normalize_item_pauses(input: &mut Value) -> Result<()> {
                 }
                 fields.remove(removed);
             }
+            if let Some(Value::Object(auth)) = fields.get_mut("requires_user_auth") {
+                normalize_user_auth(auth)?;
+            }
             let Some(waiting) = fields.get_mut("waiting_on") else {
                 continue;
             };
@@ -107,6 +110,56 @@ fn normalize_item_pauses(input: &mut Value) -> Result<()> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// What needs-you may be used for: only things the user alone can decide or
+/// do. `(kind, label)`: the model sends `kind`, the stored reason starts with
+/// `[label] ` so the user sees why it is theirs (screen and Telegram).
+const USER_AUTH_KINDS: &[(&str, &str)] = &[
+    ("goal_change", "목표·기준 변경"),
+    ("login_or_secret", "로그인·비밀값"),
+    ("irreversible", "되돌릴 수 없는 일"),
+    ("conflicting_instructions", "지시 충돌"),
+    // `jcode-harness decide` ended without the two models agreeing.
+    ("models_disagree", "모델 합의 실패"),
+];
+
+/// `{reason, kind}` from the model becomes `{reason: "[label] reason"}`. An
+/// item written back from storage already carries its label and no kind.
+fn normalize_user_auth(auth: &mut serde_json::Map<String, Value>) -> Result<()> {
+    let kind = auth.remove("kind");
+    let Some(reason) = auth
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(str::to_string)
+    else {
+        // An empty or missing reason is rejected by the type itself.
+        return Ok(());
+    };
+    let labelled = |label: &str| reason.starts_with(&format!("[{label}] "));
+    let label = match kind.as_ref().and_then(Value::as_str) {
+        Some(kind) => USER_AUTH_KINDS
+            .iter()
+            .find(|(name, _)| *name == kind)
+            .map(|(_, label)| *label),
+        None if USER_AUTH_KINDS.iter().any(|(_, label)| labelled(label)) => return Ok(()),
+        None => None,
+    };
+    let Some(label) = label else {
+        bail!(
+            "requires_user_auth is only for what the user alone can decide or do. Set kind to one of: \
+             goal_change (the goal, scope or acceptance criteria would change), login_or_secret (a login, 2FA or credential), \
+             irreversible (payment, deletion, sending), conflicting_instructions (two of the user's instructions contradict), \
+             models_disagree (`jcode-harness decide` ended without agreement). Any other decision is not the user's to make: get it settled with `jcode-harness decide \"<question with facts and options>\"` \
+             (two models agree on it and the user is told the result), then keep working."
+        );
+    };
+    if !labelled(label) {
+        auth.insert("reason".into(), json!(format!("[{label}] {reason}")));
     }
     Ok(())
 }
@@ -1086,11 +1139,12 @@ impl Tool for TodoTool {
                             },
                             "requires_user_auth": {
                                 "type": ["object", "null"],
-                                "description": "Pause until the user does something only they can do: a login, 2FA prompt, or credential, or a decision or answer only the user can give. Retries and waits on other agents do not qualify (use waiting_on). Work after it in the plan pauses too; other todos stay yours. null clears.",
-                                "required": ["reason"],
+                                "description": "Pause until the user does something only they can do. kind: goal_change, login_or_secret, irreversible, conflicting_instructions or models_disagree; any other decision goes to `jcode-harness decide`. reason: question, facts, options, recommendation (sent to their phone). Retries and waits on other agents do not qualify (use waiting_on). Work after it in the plan pauses too; null clears.",
+                                "required": ["reason", "kind"],
                                 "additionalProperties": false,
                                 "properties": {
-                                    "reason": {"type": "string", "minLength": 1}
+                                    "reason": {"type": "string", "minLength": 1},
+                                    "kind": {"type": "string"}
                                 }
                             },
                             "status": {

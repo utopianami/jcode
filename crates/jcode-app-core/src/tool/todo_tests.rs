@@ -111,7 +111,7 @@ fn hierarchy_open_items_validate_fields_and_types() {
     let item = json!({"name":"Implement","description":"Keep the full brief",
         "status":"pending","priority":"high","confidence":"validated",
         "waiting_on":{"ids":["background_1"],"reason":"Build running"},
-        "requires_user_auth":{"reason":"Sign in"}});
+        "requires_user_auth":{"reason":"Sign in", "kind":"login_or_secret"}});
     let parsed = parse_todo_input(wrap(item.clone())).unwrap().todos.unwrap();
     assert_eq!(parsed[0].content, "Implement");
     assert_eq!(parsed[0].details.as_deref(), Some("Keep the full brief"));
@@ -287,7 +287,8 @@ fn model_facing_descriptions_stay_compact() {
     // Item-field guidance is written once, on add. Other routes are open.
     assert!(bytes < 2_600, "todo descriptions grew to {bytes} bytes");
     assert!(
-        schema.to_string().len() < 6_680,
+        // +140 for requires_user_auth.kind (which of the user's own decisions it is).
+        schema.to_string().len() < 6_820,
         "todo schema grew to {} bytes",
         schema.to_string().len()
     );

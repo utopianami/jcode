@@ -96,7 +96,10 @@ fn failing_verify_returns_the_output_to_the_model() {
         "echo 'expected 42, got 41'; echo oops >&2; exit 3",
         "active",
     );
-    let GateOutcome::Failed { message, notice } = evaluate(dir.path(), "s1") else {
+    let GateOutcome::Failed {
+        message, notice, ..
+    } = evaluate(dir.path(), "s1")
+    else {
         panic!("expected Failed");
     };
     assert!(message.starts_with(VERIFY_FAILED_PREFIX));
@@ -422,7 +425,10 @@ fn rejected_evaluation_keeps_the_goal_open_and_tells_the_model_why() {
         serde_json::json!({"evaluate": "echo 'R1 not met: report.md is missing'; exit 1"}),
     );
     let outcome = evaluate(dir.path(), "s1");
-    let GateOutcome::Failed { message, notice } = &outcome else {
+    let GateOutcome::Failed {
+        message, notice, ..
+    } = &outcome
+    else {
         panic!("{outcome:?}");
     };
     assert!(message.starts_with(EVALUATION_FAILED_PREFIX), "{message}");
@@ -529,8 +535,10 @@ fn progress_is_reported_before_the_evaluation_starts() {
     });
     assert!(matches!(outcome, GateOutcome::Passed { .. }));
     let seen = seen.into_inner().unwrap();
-    assert_eq!(seen.len(), 1);
-    assert!(seen[0].contains("independent evaluation"), "{seen:?}");
+    // First the verify run is announced (only when it really runs), then the evaluation.
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen[0].contains("Checking the project goal"), "{seen:?}");
+    assert!(seen[1].contains("independent evaluation"), "{seen:?}");
 }
 
 #[test]
@@ -751,6 +759,139 @@ fn a_goal_that_is_one_step_of_a_plan_shows_which_step() {
     assert_eq!(shown.state, GoalState::Done);
     assert!(
         shown.text.starts_with("goal done [T2 2/5]: "),
+        "{}",
+        shown.text
+    );
+}
+
+// ---------- unchanged work tree, outside causes, weak verify command ----------
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@t")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@t")
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "git {args:?}: {status:?}");
+}
+
+/// A git project with one committed file and the goal in `.harness/` (not committed).
+fn git_project(extra: serde_json::Value) -> tempfile::TempDir {
+    let dir = project_with(extra);
+    git(dir.path(), &["init", "-q"]);
+    fs::write(dir.path().join("code.txt"), "v1").unwrap();
+    git(dir.path(), &["add", "code.txt"]);
+    git(dir.path(), &["commit", "-qm", "first"]);
+    dir
+}
+
+#[test]
+fn an_unchanged_work_tree_is_not_checked_again() {
+    let dir = git_project(serde_json::json!({"verify": "exit 1", "evaluate": null}));
+    assert!(matches!(
+        evaluate(dir.path(), "s1"),
+        GateOutcome::Failed { .. }
+    ));
+    // Nothing changed (the gate's own files in .harness/ do not count): no second run.
+    assert_eq!(evaluate(dir.path(), "s1"), GateOutcome::NotApplicable);
+    assert_eq!(log_lines(dir.path()).len(), 1);
+    // An edit to a tracked file, and a new untracked file, each count as a change.
+    fs::write(dir.path().join("code.txt"), "v2").unwrap();
+    assert!(matches!(
+        evaluate(dir.path(), "s1"),
+        GateOutcome::Failed { .. }
+    ));
+    fs::write(dir.path().join("new.txt"), "x").unwrap();
+    assert!(matches!(
+        evaluate(dir.path(), "s1"),
+        GateOutcome::Failed { .. }
+    ));
+    assert_eq!(log_lines(dir.path()).len(), 3);
+}
+
+#[test]
+fn the_user_speaking_allows_one_more_run_on_the_same_tree() {
+    let dir = git_project(serde_json::json!({"verify": "exit 1", "evaluate": null}));
+    assert!(matches!(
+        evaluate(dir.path(), "s1"),
+        GateOutcome::Failed { .. }
+    ));
+    note_user_turn(dir.path(), "s1");
+    assert!(matches!(
+        evaluate(dir.path(), "s1"),
+        GateOutcome::Failed { .. }
+    ));
+    assert_eq!(evaluate(dir.path(), "s1"), GateOutcome::NotApplicable);
+    assert_eq!(log_lines(dir.path()).len(), 2);
+}
+
+#[test]
+fn worktree_fingerprint_is_none_outside_git() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(worktree_fingerprint(dir.path()), None);
+}
+
+#[test]
+fn an_outside_cause_goes_to_the_user_once_and_never_to_the_model() {
+    let dir = git_project(
+        serde_json::json!({"verify": "echo 'valley login needed'; exit 75", "evaluate": null}),
+    );
+    let outcome = evaluate(dir.path(), "s1");
+    let GateOutcome::NeedsUser { notice, alert } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(*alert);
+    assert!(notice.contains("valley login needed"), "{notice}");
+    assert_eq!(log_lines(dir.path())[0]["outcome"], "external");
+    // Same tree: not run again.
+    assert_eq!(evaluate(dir.path(), "s1"), GateOutcome::NotApplicable);
+    // The user spoke: one more run. Same cause: shown, but not sent again.
+    note_user_turn(dir.path(), "s1");
+    let outcome = evaluate(dir.path(), "s1");
+    let GateOutcome::NeedsUser { alert, .. } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(!*alert);
+    assert_eq!(goal_status(dir.path()), "active");
+}
+
+#[test]
+fn a_weak_verify_command_is_sent_to_the_user_at_the_first_rejection() {
+    let dir = project_with(serde_json::json!({
+        "evaluate": "echo 'blocker: the verify command passes without testing R3'; exit 3"
+    }));
+    let outcome = evaluate(dir.path(), "s1");
+    let GateOutcome::Failed { message, alert, .. } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(message.starts_with(EVALUATION_FAILED_PREFIX), "{message}");
+    assert!(message.contains("only the user"), "{message}");
+    let alert = alert
+        .as_deref()
+        .expect("the user is told at the first rejection");
+    assert!(alert.contains("without testing R3"), "{alert}");
+    assert_eq!(log_lines(dir.path())[1]["outcome"], "verify_inadequate");
+    // Same verify command: the user is not told again.
+    let outcome = evaluate(dir.path(), "s1");
+    let GateOutcome::Failed { alert, .. } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(alert.is_none());
+}
+
+#[test]
+fn a_draft_goal_is_not_checked_and_asks_for_approval_on_screen() {
+    let dir = project("exit 1", "draft");
+    assert_eq!(evaluate(dir.path(), "s1"), GateOutcome::NotApplicable);
+    let shown = goal_display(dir.path()).unwrap();
+    assert_eq!(shown.state, GoalState::Stopped);
+    assert!(
+        shown.text.contains("jcode-harness goal approve"),
         "{}",
         shown.text
     );

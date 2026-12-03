@@ -97,10 +97,56 @@ fn running_work(todos: &crate::todo::followup::TodoSnapshot) -> (Vec<String>, Ve
 }
 
 /// The user sent a message: earlier failure counts no longer say the session is stuck.
+/// Also remember what the work tree looked like, so a turn that only answered
+/// (changed no file) is not pushed on afterwards (see [`unchanged_since_user_turn`]).
 pub(super) fn note_user_turn(agent: &Agent) {
+    let session_id = agent.session_id().to_string();
+    let baseline = turn_state(agent);
+    user_turn_baselines()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(session_id, baseline);
     if let Some((session_id, cwd)) = gated_session(agent) {
         jcode_project_control::note_user_turn(&cwd, &session_id);
     }
+}
+
+fn user_turn_baselines()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, Option<String>>> {
+    static BASELINES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
+    > = std::sync::OnceLock::new();
+    BASELINES.get_or_init(Default::default)
+}
+
+/// Whether the work tree and the todo plan are exactly as they were when the user last spoke: the
+/// turn answered a question, or the model was told to wait. Then nothing is
+/// pushed to the model (todo reminders, quality digests, the goal check): a
+/// push would turn a reply to the user into unasked work. `false` outside git
+/// and when no user turn was seen, which keeps the old behaviour there.
+pub(super) fn unchanged_since_user_turn(agent: &Agent) -> bool {
+    let baseline = user_turn_baselines()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(agent.session_id())
+        .cloned()
+        .flatten();
+    let Some(baseline) = baseline else {
+        return false;
+    };
+    turn_state(agent).is_some_and(|now| now == baseline)
+}
+
+/// The work tree fingerprint plus the session's todo plan. `None` outside git.
+fn turn_state(agent: &Agent) -> Option<String> {
+    let tree = agent
+        .working_dir()
+        .and_then(|dir| jcode_project_control::worktree_fingerprint(std::path::Path::new(dir)))?;
+    let todos = crate::todo::load_todos(agent.session_id())
+        .ok()
+        .and_then(|todos| serde_json::to_string(&todos).ok())
+        .unwrap_or_default();
+    Some(format!("{tree}\n{todos}"))
 }
 
 /// Run the project's verify command when the session is about to go idle.
@@ -143,14 +189,6 @@ pub(super) async fn push_if_unverified(
         );
         return Ok(false);
     }
-    notify(
-        event_tx,
-        format!(
-            "Checking the project goal before stopping: running `{}` in {} (live output: .harness/verify-output.log)",
-            goal.verify,
-            goal.root.display()
-        ),
-    );
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(cancel.clone());
     let outcome = {
@@ -179,10 +217,24 @@ pub(super) async fn push_if_unverified(
             notify(event_tx, notice);
             Ok(false)
         }
+        GateOutcome::NeedsUser { notice, alert } => {
+            crate::logging::info(&format!(
+                "PROJECT_GATE session={session_id} outcome=needs_user alert={alert}"
+            ));
+            if alert {
+                alert_user(&goal, &notice);
+            }
+            notify(event_tx, notice);
+            Ok(false)
+        }
         GateOutcome::Failed {
             mut message,
             notice,
+            alert,
         } => {
+            if let Some(alert) = alert {
+                alert_user(&goal, &alert);
+            }
             if !unawaited.is_empty() {
                 message.push_str(&format!(
                     "\n\nBackground tasks of this session are still running: {}. If the goal depends on one of them, do not report on it now: record the wait with the todo tool (`waiting_on` with the task id on the todo it blocks) and end the turn. The harness then postpones this check until the task has ended.",
