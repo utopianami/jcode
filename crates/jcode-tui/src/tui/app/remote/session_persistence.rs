@@ -59,7 +59,65 @@ where
     update(&mut session);
     session.save()?;
     app.session = session;
+    app.reapply_subscribed_working_dir();
     Ok(())
+}
+
+/// The folder the server binds a session to when this client subscribes with
+/// `reported`. Mirrors the server rule (`effective_subscribe_working_dir`,
+/// issue #481): a reported home folder does not replace another folder.
+pub(in crate::tui::app) fn subscribed_working_dir(
+    current: Option<&str>,
+    reported: Option<&str>,
+    home: Option<&std::path::Path>,
+) -> Option<String> {
+    let current = current.map(str::trim).filter(|dir| !dir.is_empty());
+    let Some(reported) = reported.map(str::trim).filter(|dir| !dir.is_empty()) else {
+        return current.map(str::to_string);
+    };
+    if let (Some(current), Some(home)) = (current, home)
+        && std::path::Path::new(reported) == home
+        && std::path::Path::new(current) != home
+    {
+        return Some(current.to_string());
+    }
+    Some(reported.to_string())
+}
+
+impl App {
+    /// Take the folder the server binds this session to on subscribe. A resumed
+    /// session is loaded from disk first, and that copy can name the folder it
+    /// was created in (palmtree: created in seesaw, resumed from dotfiles/jcode),
+    /// so the goal line showed another project's goal.
+    pub(in crate::tui::app) fn adopt_subscribe_working_dir(
+        &mut self,
+        remote_working_dir: Option<&str>,
+    ) {
+        if crate::tui::is_ssh_remote() {
+            // `run_remote` already uses the remote folder; the laptop cwd is unrelated.
+            return;
+        }
+        let (reported, _selfdev) = crate::tui::subscribe_metadata(remote_working_dir);
+        let dir = subscribed_working_dir(
+            self.session.working_dir.as_deref(),
+            reported.as_deref(),
+            dirs::home_dir().as_deref(),
+        );
+        self.session.working_dir = dir.clone();
+        self.subscribed_working_dir = dir.map(|dir| (self.session.id.clone(), dir));
+    }
+
+    /// After the session is reloaded from disk, keep the subscribed folder: the
+    /// file can still hold the old one until the server saves the new binding.
+    pub(in crate::tui::app) fn reapply_subscribed_working_dir(&mut self) {
+        // Only for the session it was subscribed for: a session switched to later
+        // keeps its own folder on the server.
+        if let Some((session_id, dir)) = &self.subscribed_working_dir
+            && *session_id == self.session.id
+        {
+            self.session.working_dir = Some(dir.clone());
+        }
+    }
 }
 
 pub(super) fn reload_marker_active() -> bool {

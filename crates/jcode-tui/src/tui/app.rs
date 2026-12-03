@@ -1591,6 +1591,9 @@ pub struct App {
     /// periodic poll is needed. Learned from the snapshots themselves and
     /// cleared on reconnect, since the next server may be an older build.
     remote_todos_pushed: bool,
+    /// Folder this remote client subscribed with, as the server binds it.
+    /// Kept so a session reloaded from disk does not fall back to an old one.
+    subscribed_working_dir: Option<(String, String)>,
     /// Hash of the todo payload rendered into the inline chat todo card, used
     /// to keep the card live-updating while it stays in the transcript.
     todo_card_rendered_hash: u64,

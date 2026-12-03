@@ -1305,3 +1305,108 @@ mod additional_reload_handoff_active_when_server_flag_is_set;
 
 #[path = "remote_submission_routing_tests.rs"]
 mod submission_routing;
+
+#[test]
+fn resumed_remote_session_shows_the_folder_it_subscribes_from() {
+    // palmtree: created in seesaw, resumed from dotfiles/jcode. The server bound the
+    // session to the subscribe folder, but the TUI kept the copy loaded from disk and
+    // showed seesaw's goal. Before connecting, the client must take the same folder
+    // the server will bind.
+    use crate::tui::TuiState;
+    let mut app = create_test_app();
+    app.is_remote = true;
+    app.session.working_dir = Some("/stale/seesaw".to_string());
+    app.adopt_subscribe_working_dir(Some("/home/me/dotfiles/jcode"));
+    assert_eq!(app.working_dir().as_deref(), Some("/home/me/dotfiles/jcode"));
+}
+
+#[test]
+fn status_line_shows_the_goal_of_the_subscribed_folder_not_the_stale_one() {
+    fn project(goal: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".harness")).unwrap();
+        std::fs::write(
+            dir.path().join(".harness/goal.json"),
+            format!(r#"{{"goal": "{goal}", "verify": "true", "status": "active"}}"#),
+        )
+        .unwrap();
+        dir
+    }
+    // Wide enough that a test-only redraw notice cannot push the goal off the line.
+    fn screen(app: &crate::tui::app::App) -> String {
+        let backend = ratatui::backend::TestBackend::new(320, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| crate::tui::render_frame(frame, app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        buffer
+            .content
+            .chunks(buffer.area.width as usize)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    let other = project("seesaw-goal");
+    let here = project("dotfiles-goal");
+    let mut app = create_test_app();
+    app.is_remote = true;
+    app.session.working_dir = other.path().to_str().map(str::to_string);
+    assert!(screen(&app).contains("seesaw-goal"));
+
+    app.adopt_subscribe_working_dir(here.path().to_str());
+    let shown = screen(&app);
+    assert!(shown.contains("dotfiles-goal"), "{shown}");
+    assert!(!shown.contains("seesaw-goal"), "{shown}");
+
+    // Creating or deleting the other project's goal does not reach this session.
+    std::fs::remove_file(other.path().join(".harness/goal.json")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let shown = screen(&app);
+    assert!(shown.contains("dotfiles-goal"), "{shown}");
+}
+
+#[test]
+fn session_reloaded_from_disk_keeps_the_subscribed_folder() {
+    // A metadata update reloads the session file, which can still hold the old
+    // folder until the server saves the new binding.
+    use crate::tui::TuiState;
+    let mut app = create_test_app();
+    app.is_remote = true;
+    app.adopt_subscribe_working_dir(Some("/home/me/dotfiles/jcode"));
+    app.session.working_dir = Some("/stale/seesaw".to_string());
+    app.reapply_subscribed_working_dir();
+    assert_eq!(app.working_dir().as_deref(), Some("/home/me/dotfiles/jcode"));
+
+    // A different session loaded later keeps its own folder.
+    app.session.id = "session_other".to_string();
+    app.session.working_dir = Some("/p/other".to_string());
+    app.reapply_subscribed_working_dir();
+    assert_eq!(app.working_dir().as_deref(), Some("/p/other"));
+}
+
+#[test]
+fn subscribe_folder_follows_the_server_home_rule() {
+    use super::session_persistence::subscribed_working_dir;
+    let home = std::path::Path::new("/home/me");
+    // Another folder replaces the stale one.
+    assert_eq!(
+        subscribed_working_dir(Some("/p/seesaw"), Some("/p/dotfiles"), Some(home)).as_deref(),
+        Some("/p/dotfiles")
+    );
+    // The server ignores home when the session already has another folder (#481).
+    assert_eq!(
+        subscribed_working_dir(Some("/p/seesaw"), Some("/home/me"), Some(home)).as_deref(),
+        Some("/p/seesaw")
+    );
+    // Home is accepted for a session without a folder.
+    assert_eq!(
+        subscribed_working_dir(None, Some("/home/me"), Some(home)).as_deref(),
+        Some("/home/me")
+    );
+    // No report keeps what is there.
+    assert_eq!(
+        subscribed_working_dir(Some("/p/seesaw"), None, Some(home)).as_deref(),
+        Some("/p/seesaw")
+    );
+}

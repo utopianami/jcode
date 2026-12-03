@@ -34,6 +34,8 @@ impl App {
             // Each pass connects afresh, possibly to an older server. Poll
             // todos again until this server shows that it pushes them.
             self.remote_todos_pushed = false;
+            // Show the folder the server binds on this Subscribe, not a stale copy.
+            self.adopt_subscribe_working_dir(remote_working_dir.as_deref());
             if self.display_messages.is_empty() {
                 if self.server_spawning {
                     self.set_remote_startup_phase(super::super::RemoteStartupPhase::StartingServer);
