@@ -211,37 +211,19 @@ fn test_handterm_native_scroll_command_updates_chat_offset() {
         pane: super::handterm_native_scroll::PaneKind::Chat,
         delta: -2,
     });
-    assert_eq!(
-        app.scroll_offset, 5,
-        "the first row should render immediately"
-    );
-    assert_eq!(
-        app.mouse_scroll_queue, -1,
-        "the second row should remain queued"
-    );
+    assert_eq!(app.scroll_offset, 4, "the whole delta lands at once");
+    assert_eq!(app.mouse_scroll_queue, 0, "nothing is left to glide");
     app.progress_mouse_scroll_animation();
-    assert_eq!(app.scroll_offset, 4);
+    assert_eq!(app.scroll_offset, 4, "no movement after the gesture ends");
 
     app.apply_handterm_native_scroll(super::handterm_native_scroll::HostToApp::Scroll {
         pane: super::handterm_native_scroll::PaneKind::Chat,
         delta: 3,
     });
-    assert_eq!(
-        app.scroll_offset, 5,
-        "the first row should render immediately"
-    );
-    assert_eq!(
-        app.mouse_scroll_queue, 2,
-        "later rows should animate on ticks"
-    );
+    assert_eq!(app.scroll_offset, 7, "the whole delta lands at once");
+    assert_eq!(app.mouse_scroll_queue, 0);
     app.progress_mouse_scroll_animation();
-    assert_eq!(
-        app.scroll_offset, 6,
-        "the queued rows should be revealed separately"
-    );
-    assert_eq!(app.mouse_scroll_queue, 1);
-    app.progress_mouse_scroll_animation();
-    assert_eq!(app.scroll_offset, 7);
+    assert_eq!(app.scroll_offset, 7, "no movement after the gesture ends");
 }
 
 #[cfg(unix)]
@@ -294,8 +276,8 @@ fn test_handterm_native_scroll_client_roundtrips_over_socket() {
         .expect("scroll command should arrive");
 
     app.apply_handterm_native_scroll(command);
-    assert_eq!(app.scroll_offset, 5);
-    assert_eq!(app.mouse_scroll_queue, -1);
+    assert_eq!(app.scroll_offset, 4);
+    assert_eq!(app.mouse_scroll_queue, 0);
     app.progress_mouse_scroll_animation();
     assert_eq!(app.scroll_offset, 4);
 

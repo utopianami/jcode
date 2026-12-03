@@ -1898,8 +1898,9 @@ pub struct App {
     /// without the clear-then-repaint flicker around kitty image placeholders
     /// (issue #404).
     force_full_repaint: bool,
-    /// Last mouse scroll event timestamp (for trackpad velocity detection)
-    last_mouse_scroll: Option<Instant>,
+    /// Last mouse scroll event timestamp and direction (for flick velocity
+    /// detection; a reversal never counts as a flick)
+    last_mouse_scroll: Option<(Instant, i16)>,
     /// Active smooth-scroll target for queued mouse-wheel motion.
     mouse_scroll_target: Option<MouseScrollTarget>,
     /// Remaining queued mouse-wheel lines. Positive = down, negative = up.

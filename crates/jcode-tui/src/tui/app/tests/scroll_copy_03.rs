@@ -1713,3 +1713,35 @@ fn test_alt_e_expands_prompt_preview_to_multiple_prompts() {
 
 #[path = "scroll_copy_03_additional_tests.rs"]
 mod additional_test_scroll_ctrl_k_j_offset;
+
+#[test]
+fn test_wheel_moves_only_while_it_turns_no_trailing_glide() {
+    // A fast flick used to leave lines in the momentum queue that kept
+    // scrolling for a few frames after the wheel stopped (it "drifted" 2-3
+    // more steps). Every notch must be applied right away and leave nothing.
+    let _render_lock = scroll_render_test_lock();
+    let (mut app, mut terminal) = create_scroll_test_app(80, 25, 1, 200);
+    render_and_snap(&app, &mut terminal);
+    for _ in 0..6 {
+        app.enqueue_mouse_scroll(super::MouseScrollTarget::Chat, -1);
+    }
+    assert_eq!(app.mouse_scroll_queue, 0, "nothing left to glide after the wheel stops");
+    let offset = app.scroll_offset;
+    app.progress_mouse_scroll_animation();
+    assert_eq!(app.scroll_offset, offset, "the view must not move on later frames");
+}
+
+#[test]
+fn test_native_scroll_moves_only_while_it_turns_no_trailing_glide() {
+    // The native terminal integration sends exact row deltas. They used to be
+    // revealed one row per frame, so the view kept moving after the gesture
+    // ended. The whole delta must land at once.
+    let _render_lock = scroll_render_test_lock();
+    let (mut app, mut terminal) = create_scroll_test_app(80, 25, 1, 200);
+    render_and_snap(&app, &mut terminal);
+    app.enqueue_native_scroll(super::MouseScrollTarget::Chat, -7);
+    assert_eq!(app.mouse_scroll_queue, 0, "nothing left to glide after the gesture");
+    let offset = app.scroll_offset;
+    app.progress_mouse_scroll_animation();
+    assert_eq!(app.scroll_offset, offset, "the view must not move on later frames");
+}

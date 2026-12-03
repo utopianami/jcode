@@ -761,9 +761,12 @@ impl App {
         let now = Instant::now();
         let multiplier = self
             .last_mouse_scroll
-            .map(|last| Self::scroll_acceleration_multiplier(now.saturating_duration_since(last)))
+            .filter(|(_, last_direction)| *last_direction == direction.signum())
+            .map(|(last, _)| {
+                Self::scroll_acceleration_multiplier(now.saturating_duration_since(last))
+            })
             .unwrap_or(1);
-        self.last_mouse_scroll = Some(now);
+        self.last_mouse_scroll = Some((now, direction.signum()));
         let intent = Self::scroll_intent_lines(multiplier);
         let delta = direction * intent;
         self.mouse_scroll_queue = self
@@ -785,15 +788,17 @@ impl App {
                 ],
             );
         }
-        self.drain_mouse_scroll_animation(Self::MOUSE_SCROLL_INTENT_LINES as usize);
+        // Apply the whole notch now. Leaving lines queued made the view keep
+        // gliding for a few frames after the wheel had stopped.
+        self.drain_mouse_scroll_animation(self.mouse_scroll_queue.unsigned_abs() as usize);
     }
 
     /// Queue an exact row delta supplied by a native terminal integration.
     ///
     /// Unlike a terminal mouse notch, the native host has already converted its
     /// pixel gesture into rows, so applying the regular three-line intent would
-    /// amplify the gesture. Commit one row immediately for responsive feedback
-    /// and let subsequent redraw ticks reveal the remaining intermediate rows.
+    /// amplify the gesture. The whole delta is applied immediately so the view
+    /// stops as soon as the gesture does.
     pub(super) fn enqueue_native_scroll(&mut self, target: MouseScrollTarget, delta: i32) {
         if delta == 0 {
             return;
@@ -809,7 +814,7 @@ impl App {
             .mouse_scroll_queue
             .saturating_add(delta)
             .clamp(-Self::MOUSE_SCROLL_MAX_QUEUE, Self::MOUSE_SCROLL_MAX_QUEUE);
-        self.drain_mouse_scroll_animation(1);
+        self.drain_mouse_scroll_animation(self.mouse_scroll_queue.unsigned_abs() as usize);
     }
 
     /// Map the gap between consecutive wheel events to an intent multiplier. A
