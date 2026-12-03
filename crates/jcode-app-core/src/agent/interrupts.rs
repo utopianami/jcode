@@ -48,6 +48,30 @@ fn soft_interrupt_protocol_display_role(source: SoftInterruptSource) -> Option<S
     }
 }
 
+/// A message typed or spoken by the person, as opposed to an automatic
+/// notice (worker report, background task, file activity, system).
+pub(super) fn is_direct_user_source(source: SoftInterruptSource) -> bool {
+    matches!(
+        source,
+        SoftInterruptSource::User | SoftInterruptSource::JarvisUser
+    )
+}
+
+pub(super) fn has_direct_user_message(queue: &SoftInterruptQueue) -> bool {
+    queue
+        .lock()
+        .map(|queue| {
+            queue
+                .iter()
+                .any(|message| is_direct_user_source(message.source))
+        })
+        .unwrap_or(false)
+}
+
+/// Follows a mid-turn user message so the model answers the person before it
+/// returns to automatic follow-ups or its earlier plan.
+pub(super) const MID_TURN_USER_REMINDER: &str = "<system-reminder>\nThe user sent the message above while you were working. Answer it first (or act on it, if it is an instruction) before handling automatic notices or continuing your earlier plan. Do not cancel or undo work already in progress unless the user asks. Afterwards, resume the earlier work if it is still wanted.\n</system-reminder>";
+
 #[derive(Debug, Clone)]
 pub(super) struct InjectedSoftInterrupt {
     pub(super) content: String,
@@ -412,8 +436,26 @@ impl Agent {
                     .map(|message| message.content.len())
                     .sum::<usize>()
             ));
-            queue.drain(..).collect()
+            // When the person has written, deliver only their messages now.
+            // Automatic notices stay queued (in order) for the boundary after
+            // the model has answered, so a question is never buried under or
+            // delayed by worker reports that arrived around it.
+            if queue
+                .iter()
+                .any(|message| is_direct_user_source(message.source))
+            {
+                let (direct, automatic): (Vec<_>, Vec<_>) = queue
+                    .drain(..)
+                    .partition(|message| is_direct_user_source(message.source));
+                *queue = automatic;
+                direct
+            } else {
+                queue.drain(..).collect()
+            }
         };
+        let has_direct_user = messages
+            .iter()
+            .any(|message| is_direct_user_source(message.source));
 
         let mut injected = Vec::new();
         let mut current_source: Option<SoftInterruptSource> = None;
@@ -486,6 +528,17 @@ impl Agent {
                 &mut current_parts,
                 &mut current_images,
                 &mut current_ids,
+            );
+        }
+
+        if has_direct_user {
+            self.add_message_with_display_role(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: MID_TURN_USER_REMINDER.to_string(),
+                    cache_control: None,
+                }],
+                Some(StoredDisplayRole::System),
             );
         }
 

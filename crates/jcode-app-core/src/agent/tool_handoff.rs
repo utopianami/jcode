@@ -14,6 +14,21 @@ pub(super) fn auto_background_allowed(name: &str, input: &serde_json::Value) -> 
         && !(name == "bg" && input.get("action").and_then(|value| value.as_str()) == Some("wait"))
 }
 
+/// A pure wait the person's new message may end early. The awaited tasks keep
+/// running; only the observation stops, so nothing in flight is cancelled.
+pub(super) fn wait_yields_to_user(name: &str, input: &serde_json::Value) -> bool {
+    name == "bg" && input.get("action").and_then(|value| value.as_str()) == Some("wait")
+}
+
+/// Resolves once a direct user message is queued for this session.
+pub(super) async fn wait_for_direct_user_message(queue: &jcode_agent_runtime::SoftInterruptQueue) {
+    while !crate::agent::interrupts::has_direct_user_message(queue) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+pub(super) const WAIT_YIELDED_TO_USER: &str = "Wait ended early because the user sent a new message. The awaited background task(s) are still running and were not cancelled. Answer the user first, then call bg wait again if you still need the result.";
+
 /// Name a handed-off task after the call's `intent`, so wait rows read
 /// "Waiting for Run parser tests" instead of "Waiting for bash".
 pub(super) fn handoff_display_name(input: &serde_json::Value) -> Option<String> {

@@ -642,11 +642,9 @@ async fn queued_soft_interrupt_images_are_injected_as_image_blocks() {
     let injected = agent.inject_soft_interrupts();
 
     assert_eq!(injected.len(), 1);
-    let message = agent
-        .session
-        .messages
-        .last()
-        .expect("soft interrupt should append a user message");
+    // The answer-first reminder follows the user's message.
+    let messages = &agent.session.messages;
+    let message = &messages[messages.len() - 2];
     assert!(matches!(
         &message.content[0],
         ContentBlock::Image { media_type, data }
@@ -659,7 +657,7 @@ async fn queued_soft_interrupt_images_are_injected_as_image_blocks() {
 }
 
 #[tokio::test]
-async fn injected_soft_interrupts_report_client_ids_per_group_in_queue_order() {
+async fn injected_soft_interrupts_report_client_ids_per_group_user_last() {
     let provider: Arc<dyn Provider> = Arc::new(NativeAutoCompactionProvider);
     let registry = Registry::new(provider.clone()).await;
     let _guard = crate::storage::lock_test_env();
@@ -692,14 +690,12 @@ async fn injected_soft_interrupts_report_client_ids_per_group_in_queue_order() {
         .collect();
     assert_eq!(
         summary,
-        vec![
-            (
-                "one\n\nanon\n\ntwo".to_string(),
-                vec!["f1".into(), "f2".into()]
-            ),
-            ("[Background Task Completed]".to_string(), vec![]),
-            ("three".to_string(), vec!["f3".into()]),
-        ]
+        // Only the person's follow-ups are delivered now; they share one
+        // model message. The notice waits for the next boundary.
+        vec![(
+            "one\n\nanon\n\ntwo\n\nthree".to_string(),
+            vec!["f1".into(), "f2".into(), "f3".into()]
+        )]
     );
 }
 
@@ -748,7 +744,9 @@ async fn jarvis_voice_provenance_survives_history_without_marking_typed_lookalik
             if text == content && display_role.as_deref() == expected)
         );
     }
-    let stored = &agent.session.messages[agent.session.messages.len() - 2..];
+    // The last message is the answer-first reminder after mid-turn user input.
+    let len = agent.session.messages.len();
+    let stored = &agent.session.messages[len - 3..len - 1];
     for msg in stored {
         assert!(matches!(msg.role, Role::User));
         assert!(matches!(&msg.content[0], ContentBlock::Text { text, .. } if text == content));
@@ -3154,3 +3152,6 @@ mod additional_working_directory_moves_preserve_first_active_session_origin;
 
 #[path = "agent_tests/sdk_prompt_tests.rs"]
 mod sdk_prompt_tests;
+
+#[path = "agent_tests/user_question_priority.rs"]
+mod user_question_priority;

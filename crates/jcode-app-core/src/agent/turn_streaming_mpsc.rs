@@ -7,8 +7,9 @@ use super::streaming::StreamUsageRecorder;
 mod tool_handoff;
 pub(super) use tool_handoff::execute_with_background;
 use tool_handoff::{
-    auto_background_allowed, incomplete_turn_stop, reload_interrupted_tool_result,
-    wait_for_tool_handoff,
+    WAIT_YIELDED_TO_USER, auto_background_allowed, incomplete_turn_stop,
+    reload_interrupted_tool_result, wait_for_direct_user_message, wait_for_tool_handoff,
+    wait_yields_to_user,
 };
 #[path = "stream_request_preparation.rs"]
 mod stream_request_preparation;
@@ -1748,6 +1749,11 @@ impl Agent {
                 let allow_reload_handoff = tc.name == "bash";
                 let tool_result;
                 let mut automatic_background = false;
+                // A pure wait yields to the person's new message so it is
+                // answered now, not when the awaited work finishes.
+                let yields_to_user = wait_yields_to_user(&tc.name, &tc.input);
+                let user_queue = self.soft_interrupt_queue();
+                let mut yielded_to_user = false;
                 let mut tool_handle = tool_handle;
                 let running_tool_guard =
                     crate::running_tool_registry::register(self.session_id(), &tc.id, &tc.name);
@@ -1777,6 +1783,10 @@ impl Agent {
                         } else {
                             tool_result = None;
                         }
+                    }
+                    _ = wait_for_direct_user_message(&user_queue), if yields_to_user => {
+                        yielded_to_user = true;
+                        tool_result = None;
                     }
                 };
                 drop(running_tool_guard);
@@ -1853,6 +1863,31 @@ impl Agent {
                             tool_results_dirty = true;
                         }
                     }
+                } else if yielded_to_user {
+                    // Only the observation stops; the awaited tasks keep
+                    // running in the background manager.
+                    tool_handle.abort();
+                    logging::info(&format!(
+                        "Tool '{}' wait yielded to a user message after {:.1}s",
+                        tc.name,
+                        tool_elapsed.as_secs_f64()
+                    ));
+                    let _ = event_tx.send(ServerEvent::ToolDone {
+                        id: tc.id.clone(),
+                        name: tc.name.clone(),
+                        output: WAIT_YIELDED_TO_USER.to_string(),
+                        error: None,
+                    });
+                    self.add_message_with_duration(
+                        Role::User,
+                        vec![ContentBlock::ToolResult {
+                            tool_use_id: tc.id.clone(),
+                            content: WAIT_YIELDED_TO_USER.to_string(),
+                            is_error: None,
+                        }],
+                        Some(tool_elapsed.as_millis() as u64),
+                    );
+                    tool_results_dirty = true;
                 } else if self.is_graceful_shutdown() {
                     // Server reload - abort tool and save interrupted result
                     logging::info(&format!(
