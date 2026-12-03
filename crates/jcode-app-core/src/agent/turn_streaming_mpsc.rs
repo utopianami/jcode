@@ -1602,6 +1602,9 @@ impl Agent {
             let mut malformed_calls: Vec<MalformedToolCallInfo> = Vec::new();
             let mut executed_valid_call = false;
             let mut tool_results_dirty = false;
+            // Point C already gave the model the person's message; Point D
+            // must not drain the retained notices before that answer.
+            let mut point_c_delivered_direct = false;
             for tool_index in 0..tool_count {
                 // === INJECTION POINT C (before): Check for urgent abort before each tool (except first) ===
                 if tool_index > 0 && self.has_urgent_interrupt() {
@@ -1619,6 +1622,9 @@ impl Agent {
                     }
                     let tools_remaining = tool_count - tool_index;
                     let injected = self.inject_soft_interrupts();
+                    point_c_delivered_direct = injected.iter().any(|interrupt| {
+                        super::interrupts::is_direct_user_source(interrupt.source)
+                    });
                     if !injected.is_empty() {
                         for event in
                             Self::build_soft_interrupt_events(injected, "C", Some(tools_remaining))
@@ -2022,8 +2028,9 @@ impl Agent {
             // === INJECTION POINT D: All tools done, before next API call ===
             // This is the safest point for non-urgent injection since all tool_results
             // have been added and the conversation is in a valid state.
-            if let PostToolInterruptOutcome::SoftInterrupt { injected, point } =
-                self.take_post_tool_soft_interrupt()
+            if !point_c_delivered_direct
+                && let PostToolInterruptOutcome::SoftInterrupt { injected, point } =
+                    self.take_post_tool_soft_interrupt()
             {
                 for event in Self::build_soft_interrupt_events(injected, point, None) {
                     let _ = event_tx.send(event);

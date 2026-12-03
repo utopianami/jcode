@@ -13,6 +13,7 @@ type Requests = Arc<Mutex<Vec<Vec<Message>>>>;
 #[derive(Clone)]
 struct ScriptProvider {
     requests: Requests,
+    first_round: Vec<(&'static str, &'static str, Value)>,
 }
 
 #[async_trait]
@@ -31,14 +32,7 @@ impl Provider for ScriptProvider {
         };
         let events = if call == 1 {
             let mut events = Vec::new();
-            for (id, name, input) in [
-                ("slow-1", "slow", json!({})),
-                (
-                    "wait-1",
-                    "bg",
-                    json!({"action": "wait", "task_id": "worker"}),
-                ),
-            ] {
+            for (id, name, input) in self.first_round.clone() {
                 events.push(StreamEvent::ToolUseStart {
                     id: id.into(),
                     name: name.into(),
@@ -159,6 +153,14 @@ async fn user_question_preempts_long_wait_and_is_answered_before_worker_notices(
     let requests: Requests = Arc::new(Mutex::new(Vec::new()));
     let provider = Arc::new(ScriptProvider {
         requests: requests.clone(),
+        first_round: vec![
+            ("slow-1", "slow", json!({})),
+            (
+                "wait-1",
+                "bg",
+                json!({"action": "wait", "task_id": "worker"}),
+            ),
+        ],
     });
     let registry = Registry::empty();
     registry.register("slow".into(), Arc::new(SlowTool)).await;
@@ -284,4 +286,81 @@ async fn injection_delivers_direct_user_messages_and_keeps_notices_queued() {
     assert_eq!(second.len(), 1);
     assert_eq!(second[0].content, "notice");
     assert_eq!(agent.session.messages.len(), before + 1);
+}
+
+/// An urgent user message skips the remaining tools at Point C. Point D must
+/// not then drain the retained notices into the same answering request.
+#[tokio::test]
+async fn urgent_user_message_at_point_c_keeps_notices_for_after_the_answer() {
+    let _sandbox = crate::auth::test_sandbox::AuthTestSandbox::new().unwrap();
+    let requests: Requests = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(ScriptProvider {
+        requests: requests.clone(),
+        first_round: vec![("slow-1", "slow", json!({})), ("slow-2", "slow", json!({}))],
+    });
+    let registry = Registry::empty();
+    registry.register("slow".into(), Arc::new(SlowTool)).await;
+    let mut agent = Agent::new(provider, registry);
+    agent.add_message(
+        Role::User,
+        vec![ContentBlock::Text {
+            text: "fix the bugs".into(),
+            cache_control: None,
+        }],
+    );
+    let queue = agent.soft_interrupt_queue();
+    let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        agent.run_turn_streaming_mpsc(tx).await.unwrap();
+        agent
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(ServerEvent::ToolExec { id, .. }) = rx.recv().await
+                && id == "slow-1"
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("slow tool starts");
+    push(
+        &queue,
+        "worker A finished task 3",
+        SoftInterruptSource::BackgroundTask,
+    );
+    queue.lock().unwrap().push(SoftInterruptMessage {
+        content: "stop, what broke?".into(),
+        images: Vec::new(),
+        urgent: true,
+        source: SoftInterruptSource::User,
+        client_id: None,
+    });
+
+    let agent = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("turn finishes")
+        .unwrap();
+    let requests = requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 3, "answer request, then the notice request");
+    let second = &requests[1];
+    assert!(
+        tool_result(second, "slow-1")
+            .unwrap()
+            .ends_with("slow work finished")
+    );
+    assert!(tool_result(second, "slow-2").unwrap().contains("Skipped"));
+    let texts: Vec<String> = second.iter().map(text_of).collect();
+    assert!(texts.iter().any(|text| text.ends_with("stop, what broke?")));
+    assert!(
+        !texts.iter().any(|text| text.contains("worker A")),
+        "Point D must not drain notices after Point C delivered the user message"
+    );
+    let third: Vec<String> = requests[2].iter().map(text_of).collect();
+    assert!(
+        third.last().unwrap().ends_with("worker A finished task 3"),
+        "{third:?}"
+    );
+    assert_eq!(agent.soft_interrupt_count(), 0);
 }
