@@ -1364,6 +1364,14 @@ fn status_line_shows_the_goal_of_the_subscribed_folder_not_the_stale_one() {
     std::thread::sleep(std::time::Duration::from_millis(10));
     let shown = screen(&app);
     assert!(shown.contains("dotfiles-goal"), "{shown}");
+    std::fs::write(
+        other.path().join(".harness/goal.json"),
+        r#"{"goal": "seesaw-new-goal", "verify": "true", "status": "active"}"#,
+    )
+    .unwrap();
+    let shown = screen(&app);
+    assert!(shown.contains("dotfiles-goal"), "{shown}");
+    assert!(!shown.contains("seesaw-new-goal"), "{shown}");
 }
 
 #[test]
