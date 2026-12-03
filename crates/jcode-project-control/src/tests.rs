@@ -896,3 +896,15 @@ fn a_draft_goal_is_not_checked_and_asks_for_approval_on_screen() {
         shown.text
     );
 }
+
+/// After the user speaks the failure counts reset, but the status line still
+/// says the last check failed: a question turn pushes nothing to the model, so
+/// this line is where the user sees that the work is still broken.
+#[test]
+fn a_failed_check_stays_on_screen_after_the_user_speaks() {
+    let dir = project("echo nope; exit 1", "active");
+    evaluate(dir.path(), "s1");
+    note_user_turn(dir.path(), "s1");
+    let shown = goal_display(dir.path()).unwrap();
+    assert!(shown.text.contains("last check failed"), "{}", shown.text);
+}

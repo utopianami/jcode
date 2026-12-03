@@ -774,7 +774,16 @@ fn mark_done(harness: &Path, goal_value: &mut Value, now: &str) -> std::io::Resu
 /// The user spoke: forget earlier failure counts so the gate pushes again.
 pub fn note_user_turn(cwd: &Path, session: &str) {
     if let Some(goal) = active_goal(cwd, session) {
-        let _ = fs::remove_file(goal.root.join(HARNESS_DIR).join(STATE_FILE));
+        let path = goal.root.join(HARNESS_DIR).join(STATE_FILE);
+        let previous = read_json(&path).unwrap_or(Value::Null);
+        let failed = count(&previous, "total_failures") > 0
+            || previous.get("last_check_failed").and_then(Value::as_bool) == Some(true);
+        // Counts reset (the user may have fixed the cause); the fact that the
+        // last check failed stays visible on the status line.
+        let _ = fs::remove_file(&path);
+        if failed {
+            let _ = write_atomic(&path, &format!("{}\n", json!({"last_check_failed": true})));
+        }
     }
 }
 
@@ -875,6 +884,8 @@ pub fn goal_display(cwd: &Path) -> Option<GoalDisplay> {
             }
             if failures > 0 {
                 text.push_str(&format!(" · check failed ×{failures}"));
+            } else if state.get("last_check_failed").and_then(Value::as_bool) == Some(true) {
+                text.push_str(" · last check failed");
             }
             if rejections > 0 {
                 text.push_str(&format!(" · evaluator rejected ×{rejections}"));
